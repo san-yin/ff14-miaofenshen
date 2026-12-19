@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
-# 狒狒猫分身 v1.9.1 —— 作者：三音 & Trae AI
+# 狒狒猫分身 v1.9.1 —— 作者：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐
 """FF14 双开按键同步
 
 同一台电脑双开 FF14 时，把当前最前面的 FF14 窗口收到的键盘按键、鼠标侧键、
@@ -55,7 +55,7 @@ def release_cursor_clip():
 # -------------------- 程序信息 --------------------
 APP_NAME = "狒狒猫分身"
 APP_VERSION = "v1.9.1"
-APP_AUTHORS = "三音 & Trae AI"
+APP_AUTHORS = "三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐"
 APP_LICENSE = "MIT License"
 
 # -------------------- 界面缩放（DPI + 用户档位） --------------------
@@ -2711,7 +2711,7 @@ def guide_text():
 - 复现“鼠标钉死/抖动”时可另外以管理员身份运行 鼠标卡死检测.py（加 --no-autofix 只记录不自动解除），日志写入 鼠标卡死检测.log。
 
 【作者与协议】
-作者：三音 & Trae AI    开源协议：MIT License"""
+作者：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐    开源协议：MIT License"""
 
 
 def rounded_rect_points(x1, y1, x2, y2, r):

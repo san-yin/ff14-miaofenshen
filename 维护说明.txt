@@ -5,7 +5,7 @@
 ------------------------------------------------------------
 程序名称：狒狒猫分身
 当前版本：v1.9.1
-作者署名：三音 & Trae AI
+作者署名：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐
 开源协议：MIT License（见同目录 LICENSE 文件，代码内 SPDX 标识：MIT）
 运行平台：Windows 10 / 11 x64
 运行环境：Python 3（纯标准库：ctypes + tkinter + threading 等，无第三方运行依赖）

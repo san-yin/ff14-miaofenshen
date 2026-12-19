@@ -137,6 +137,6 @@ LICENSE                MIT License
 
 ## 作者与协议
 
-- 作者：三音 & Trae AI
+- 作者：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐
 - 开源协议：[MIT License](LICENSE)
 - 如果这个工具帮到了你，欢迎在 GitHub 点一个 Star ⭐ 或提交 Issue 反馈问题。

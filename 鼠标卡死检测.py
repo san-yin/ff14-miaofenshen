@@ -16,7 +16,7 @@
   python 鼠标卡死检测.py
   加 --no-autofix 可只记录不自动解除裁剪。
 
-作者：三音 & Trae AI    开源协议：MIT License
+作者：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐    开源协议：MIT License
 """
 
 import collections
