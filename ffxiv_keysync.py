@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
-# 狒狒猫分身 v1.9.1 —— 作者：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐
+# 狒狒猫分身 v1.10.3 —— 作者：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐
 """FF14 双开按键同步
 
 同一台电脑双开 FF14 时，把当前最前面的 FF14 窗口收到的键盘按键、鼠标侧键、
@@ -54,9 +54,84 @@ def release_cursor_clip():
 
 # -------------------- 程序信息 --------------------
 APP_NAME = "狒狒猫分身"
-APP_VERSION = "v1.9.1"
+APP_VERSION = "v1.10.3"
 APP_AUTHORS = "三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐"
 APP_LICENSE = "MIT License"
+
+# 跟随宏一键复制：模板固定三行，不做额外包装或空行
+FOLLOW_MACRO_TEMPLATE = "/micon 跟随 pet\n/follow <2>\n/follow <t>"
+FOLLOW_MACRO_COPY_LOG = "已复制跟随宏模板到剪贴板"
+FOLLOW_MACRO_COPY_HINT = (
+    "已复制，请在游戏内粘贴并绑定快捷键。下一步：把这里录制为同一按键；主号不要绑该宏。")
+FOLLOW_MACRO_TIP_NEXT = (
+    "已复制，请在游戏内粘贴并绑定快捷键。下一步：把「键位设置 → 跟随宏键」"
+    "录制为与小号游戏内宏相同的按键（主号不要绑该宏）。")
+FOLLOW_MACRO_FEEDBACK_MS = 2500
+
+
+def copy_follow_macro(widget, button=None, log_func=None, restore_text="复制宏", on_done=None):
+    """统一复制跟随宏模板到剪贴板；按钮短暂显示“已复制 ✓”并安全恢复。"""
+    try:
+        widget.clipboard_clear()
+        widget.clipboard_append(FOLLOW_MACRO_TEMPLATE)
+        widget.update_idletasks()
+    except Exception as e:
+        if log_func is not None:
+            try:
+                log_func("复制跟随宏失败：%s" % e)
+            except Exception:
+                pass
+        return False
+    if log_func is not None:
+        try:
+            log_func(FOLLOW_MACRO_COPY_LOG)
+        except Exception:
+            pass
+    if button is not None:
+        try:
+            old_job = getattr(button, "_follow_copy_job", None)
+            if old_job:
+                try:
+                    button.after_cancel(old_job)
+                except Exception:
+                    pass
+            button.configure(text="已复制 ✓")
+
+            def _restore():
+                try:
+                    if button.winfo_exists():
+                        button.configure(text=restore_text)
+                except Exception:
+                    pass
+                try:
+                    button._follow_copy_job = None
+                except Exception:
+                    pass
+
+            button._follow_copy_job = button.after(FOLLOW_MACRO_FEEDBACK_MS, _restore)
+            if not getattr(button, "_follow_copy_destroy_bound", False):
+                def _on_destroy(_e=None):
+                    try:
+                        job = getattr(button, "_follow_copy_job", None)
+                        if job:
+                            try:
+                                button.after_cancel(job)
+                            except Exception:
+                                pass
+                        button._follow_copy_job = None
+                    except Exception:
+                        pass
+
+                button.bind("<Destroy>", _on_destroy, add="+")
+                button._follow_copy_destroy_bound = True
+        except Exception:
+            pass
+    if on_done is not None:
+        try:
+            on_done()
+        except Exception:
+            pass
+    return True
 
 # -------------------- 界面缩放（DPI + 用户档位） --------------------
 UI_SCALE_OPTIONS = (1.0, 0.9, 0.8)  # 100% / 90% / 80%
@@ -239,6 +314,13 @@ class GUITHREADINFO(ctypes.Structure):
         ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
         ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND),
         ("rcCaret", wintypes.RECT),
+    ]
+
+
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+        ("hCursor", wintypes.HANDLE), ("ptScreenPos", wintypes.POINT),
     ]
 
 
@@ -493,6 +575,96 @@ def clip_confined(clip, work):
     )
 
 
+# 看门狗光标异常判定参数（v1.10.2：排除高 DPI 微颤与屏幕边缘正常夹紧导致的误报）
+WATCHDOG_WINDOW_SEC = 0.60
+WATCHDOG_MIN_SPAN = 0.40
+WATCHDOG_MIN_RAW_NET = 300.0  # 采样窗口内方向一致的 Raw 净位移阈值（鼠标计数）
+WATCHDOG_EDGE_MARGIN = 2
+
+
+def cursor_edge_clamp(x, y, raw_dx_net, raw_dy_net, margin=WATCHDOG_EDGE_MARGIN):
+    """光标贴屏幕边缘且 Raw 净位移正朝屏幕外推时，属于系统正常夹紧，不判定异常。"""
+    try:
+        l, t, r, b = get_virtual_screen_rect()
+    except Exception:
+        return False
+    if r <= l or b <= t:
+        return False
+    at_left = x <= l + margin
+    at_right = x >= r - 1 - margin
+    at_top = y <= t + margin
+    at_bottom = y >= b - 1 - margin
+    if not (at_left or at_right or at_top or at_bottom):
+        return False
+    if at_right and raw_dx_net > 0:
+        return True
+    if at_left and raw_dx_net < 0:
+        return True
+    if at_bottom and raw_dy_net > 0:
+        return True
+    if at_top and raw_dy_net < 0:
+        return True
+    return False
+
+
+def analyze_cursor_samples(samples):
+    """分析看门狗采样窗口，返回 (异常类型 'stuck'/'jitter'/None, 统计信息)。
+
+    samples 元素为 (time, cursor_x, cursor_y, raw_abs, raw_dx, raw_dy)。
+    - 必须存在方向一致的 Raw 净位移且足够大：高 DPI 鼠标手部微颤/来回抖动时
+      Raw 绝对位移会累积，但正负抵消、净位移很小，不应判为钉死/抖动；
+      若系统光标处于隐藏状态（独占 DirectInput 抓取的典型特征），则只要 Raw 在动
+      且光标几乎不动也可判定；
+    - 光标确实几乎不动（stuck）或在小范围内高频反向（jitter）；
+    - 光标贴在屏幕边缘且 Raw 正朝屏幕外推时视为正常夹紧，不判定；
+      若光标贴边但 Raw 正朝屏幕内推却仍不动，则仍按钉死/抖动判定（可能是被锁定）。
+    """
+    if len(samples) < 8:
+        return None, None
+    t0, x0, y0, r0, rdx0, rdy0 = samples[0]
+    tn, xn, yn, rn, rdxn, rdyn = samples[-1]
+    span = tn - t0
+    if span < WATCHDOG_MIN_SPAN:
+        return None, None
+    raw_abs = rn - r0
+    raw_dx_net = rdxn - rdx0
+    raw_dy_net = rdyn - rdy0
+    raw_net = (raw_dx_net ** 2 + raw_dy_net ** 2) ** 0.5
+    path = 0.0
+    reversals = 0
+    last_dir = 0
+    prev = samples[0]
+    for s in list(samples)[1:]:
+        dx = s[1] - prev[1]
+        dy = s[2] - prev[2]
+        path += abs(dx) + abs(dy)
+        if dx:
+            d = 1 if dx > 0 else -1
+            if last_dir and d != last_dir:
+                reversals += 1
+            last_dir = d
+        prev = s
+    net = ((xn - x0) ** 2 + (yn - y0) ** 2) ** 0.5
+    showing = cursor_showing()
+    stats = {
+        "span": span, "raw_delta": raw_abs, "raw_net": raw_net,
+        "path": path, "net": net, "reversals": reversals,
+        "x": xn, "y": yn,
+        "at_edge": cursor_edge_clamp(xn, yn, raw_dx_net, raw_dy_net),
+        "cursor_showing": showing,
+    }
+    if stats["at_edge"]:
+        return None, stats
+    hidden_pin = (showing is False and raw_abs >= 120)
+    if raw_net < WATCHDOG_MIN_RAW_NET and not hidden_pin:
+        return None, stats
+    if net <= 4 and path <= 60:
+        return "stuck", stats
+    if reversals >= 8 and net <= 8 and path <= 120:
+        return "jitter", stats
+    return None, stats
+
+
 def get_fg_capture_hwnd():
     """前台线程当前 SetCapture 的窗口句柄（0 表示没有抓取）。"""
     try:
@@ -509,6 +681,28 @@ def get_fg_capture_hwnd():
     except Exception:
         pass
     return 0
+
+
+def cursor_showing():
+    """系统光标当前是否可见（None 表示查询失败）。独占 DirectInput 抓取时通常不可见。"""
+    try:
+        ci = CURSORINFO()
+        ci.cbSize = ctypes.sizeof(CURSORINFO)
+        if user32.GetCursorInfo(ctypes.byref(ci)):
+            return bool(ci.flags & 0x00000001)  # CURSOR_SHOWING
+    except Exception:
+        pass
+    return None
+
+
+def release_window_mouse(hwnd):
+    """尝试让外部窗口释放鼠标抓取/独占（仅在检测到光标被锁定时作为恢复手段使用）。"""
+    try:
+        if user32.IsWindow(hwnd):
+            user32.PostMessageW(hwnd, 0x001F, 0, 0)  # WM_CANCELMODE
+            user32.PostMessageW(hwnd, 0x001C, 0, 0)  # WM_ACTIVATEAPP(FALSE)
+    except Exception:
+        pass
 
 
 def describe_hwnd(hwnd):
@@ -963,9 +1157,10 @@ class _Asm:
 
 def build_dinput_hook(data_addr):
     """生成 hook IDirectInputDevice8W/A::GetDeviceData(slot10) 的 x64 代码：
-    1) 先原样调用原函数（保留 DirectInput 内部状态）；
-    2) 若开启捕获，把真实返回的事件(dwOfs,dwData)写入环形缓冲；
-    3) 若开启喂事件且有待发事件，用完整 24 字节事件覆盖返回缓冲并返回 S_OK。
+    1) 当 ENABLED=1（后台喂事件模式）时不调用原函数，直接返回 S_OK：
+       有待发事件(VALID=1)则写入完整 24 字节事件并令 *pdwInOut=1，否则 *pdwInOut=0；
+       配合 Acquire 空实现（见 InjectedClient），后台进程不会真正独占鼠标；
+    2) 当 ENABLED=0 时原样调用原函数，保留 DirectInput 内部状态。
     """
     a = _Asm()
     a.emit(b"\x8B\x44\x24\x28")              # mov eax,[rsp+0x28] 第5参数 flags
@@ -980,38 +1175,16 @@ def build_dinput_hook(data_addr):
     a.emit(b"\xF0\x48\xFF\x43", D_CALLS)      # lock inc qword [rbx+CALLS]
     a.emit(b"\x4D\x89\xC4")                   # mov r12,r8 (rgdod)
     a.emit(b"\x4C\x89\xCF")                   # mov rdi,r9 (pdwInOut)
-    a.emit(b"\x48\x8B\x03")                   # mov rax,[rbx+ORIG]
-    a.emit(b"\xFF\xD0")                       # call rax
-    a.emit(b"\x89\x43", D_LASTRES)            # mov [rbx+LASTRES],eax
-    # ---- 捕获真实事件 ----
+    a.emit(b"\x8B\x43", D_ENABLED)            # mov eax,[rbx+ENABLED]
     a.emit(0x85, 0xC0)                        # test eax,eax
-    a.jcc(0x75, "cap_skip")                   # jne cap_skip
-    a.emit(b"\x8B\x0F")                       # mov ecx,[rdi]
-    a.emit(0x85, 0xC9)                        # test ecx,ecx
-    a.jcc(0x74, "cap_skip")                   # jz cap_skip
-    a.emit(b"\x8B\x43", D_CAPTURE)            # mov eax,[rbx+CAPTURE]
-    a.emit(0x85, 0xC0)
-    a.jcc(0x74, "cap_skip")
-    a.emit(b"\x8B\x53", D_CAPCNT)             # mov edx,[rbx+CAPCNT]
-    a.emit(b"\x41\x89\xD2")                   # mov r10d,edx
-    a.emit(b"\x41\x83\xE2\xFF")               # and r10d,0xFF
-    a.emit(b"\x41\xC1\xE2\x03")               # shl r10d,3
-    a.emit(b"\x49\x01\xDA")                   # add r10,rbx
-    a.emit(b"\x49\x81\xC2", struct.pack("<I", D_RING))
-    a.emit(b"\x41\x8B\x0C\x24")               # mov ecx,[r12]   dwOfs
-    a.emit(b"\x41\x89\x0A")                   # mov [r10],ecx
-    a.emit(b"\x41\x8B\x4C\x24\x04")           # mov ecx,[r12+4] dwData
-    a.emit(b"\x41\x89\x4A\x04")               # mov [r10+4],ecx
-    a.emit(b"\xF0\xFF\x43", D_CAPCNT)         # lock inc dword [rbx+CAPCNT]
-    a.label("cap_skip")
-    # ---- 喂合成事件 ----
-    a.emit(b"\x8B\x43", D_ENABLED)
-    a.emit(0x85, 0xC0)
-    a.jcc(0x74, "restore")
-    a.emit(b"\x8B\x43", D_VALID)
-    a.emit(0x85, 0xC0)
-    a.jcc(0x74, "restore")
-    a.emit(0x31, 0xC0)                        # xor eax,eax
+    a.jcc(0x74, "call_orig")                  # jz call_orig
+    # ---- 喂事件模式：不调用原函数，避免依赖真实设备状态 ----
+    a.emit(b"\x31\xC0")                       # xor eax,eax
+    a.emit(b"\x89\x07")                       # mov [rdi],eax  (*pdwInOut=0)
+    a.emit(b"\x8B\x43", D_VALID)              # mov eax,[rbx+VALID]
+    a.emit(0x85, 0xC0)                        # test eax,eax
+    a.jcc(0x74, "return_ok")                  # jz return_ok
+    a.emit(b"\x31\xC0")                       # xor eax,eax
     a.emit(b"\x49\x89\x04\x24")               # mov [r12],rax
     a.emit(b"\x49\x89\x44\x24\x08")           # mov [r12+8],rax
     a.emit(b"\x49\x89\x44\x24\x10")           # mov [r12+16],rax
@@ -1026,16 +1199,20 @@ def build_dinput_hook(data_addr):
     a.emit(b"\xC7\x43", D_VALID, b"\x00\x00\x00\x00")
     a.emit(b"\xC7\x07\x01\x00\x00\x00")       # mov dword [rdi],1
     a.emit(b"\xF0\x48\xFF\x43", D_FEED)       # lock inc qword [rbx+FEED]
-    a.emit(0x31, 0xC0)                        # xor eax,eax -> S_OK
+    a.label("return_ok")
+    a.emit(b"\x31\xC0")                       # xor eax,eax -> S_OK
     a.jmp("exit")
-    a.label("restore")
+    a.label("call_orig")
+    a.emit(b"\x48\x8B\x03")                   # mov rax,[rbx+ORIG]
+    a.emit(b"\xFF\xD0")                       # call rax
+    a.emit(b"\x89\x43", D_LASTRES)            # mov [rbx+LASTRES],eax
     a.emit(b"\x8B\x43", D_LASTRES)            # mov eax,[rbx+LASTRES]
     a.label("exit")
     a.emit(b"\x48\x83\xC4", 0x30)
     a.emit(0x5F)                              # pop rdi
     a.emit(b"\x41\x5C")                       # pop r12
     a.emit(0x5B)                              # pop rbx
-    a.emit(0xC3)                              # ret
+    a.emit(b"\xC3")                              # ret
     return a.finalize()
 
 
@@ -1087,6 +1264,7 @@ def discover_dinput_vtables():
             Release_t(slot(pDI_obj, 2))(pDI_obj)
             raise RuntimeError("CreateDevice 失败 0x%08X" % (hr & 0xFFFFFFFF))
         out[label + "_vtable"] = vptr(pDev.value)
+        out[label + "_slot7"] = slot(pDev.value, 7)   # Acquire
         out["slot10"] = slot(pDev.value, 10)
         Release_t(slot(pDev.value, 2))(pDev.value)
         Release_t(slot(pDI_obj, 2))(pDI_obj)
@@ -1123,6 +1301,10 @@ class InjectedClient:
                 cur = self._read_qword(vt[name] + 80)
                 if cur != vt["slot10"]:
                     raise RuntimeError("DirectInput vtable 校验不一致")
+                label = name[0]
+                cur7 = self._read_qword(vt[name] + 56)
+                if cur7 != vt[label + "_slot7"]:
+                    raise RuntimeError("DirectInput Acquire vtable 校验不一致")
             base = kernel32.VirtualAllocEx(h, None, 0x3000, 0x3000, 0x40)
             if not base:
                 raise RuntimeError("VirtualAllocEx 失败（错误码 %d）" % ctypes.get_last_error())
@@ -1131,15 +1313,23 @@ class InjectedClient:
             self.code_addr = base + HOOK_CODE_OFFSET
             self.write_header(enabled=0, valid=0, ofs=0, data=0, capture=0)
             self._wpm(self.code_addr, build_dinput_hook(self.data_addr))
+            # Acquire 空实现：返回 S_OK 但不真正 Acquire DirectInput 设备。
+            # 后台游戏被伪造为前台后若真正 Acquire 鼠标，独占 DirectInput 会冻结系统光标
+            # （光标钉死、Raw Input 仍在动、ClipCursor 却显示整屏）；配合 GetDeviceData
+            # hook 在 ENABLED=1 时不调用原函数，游戏仍能正常收到我们喂的镜头/滚轮事件。
+            stub_acquire = self.base + 0x1830
+            self._wpm(stub_acquire, b"\x31\xC0\xC3")  # xor eax,eax; ret
             for name in ("w_vtable", "a_vtable"):
-                sa = vt[name] + 80
-                op = wintypes.DWORD()
-                if not kernel32.VirtualProtectEx(h, sa, 8, 0x04, ctypes.byref(op)):
-                    raise RuntimeError("VirtualProtectEx 失败（错误码 %d）" % ctypes.get_last_error())
-                self._wpm(sa, struct.pack("<Q", self.code_addr))
-                rst = wintypes.DWORD()
-                kernel32.VirtualProtectEx(h, sa, 8, op.value, ctypes.byref(rst))
-                self.patched.append((sa, op.value))
+                for slot_off, new_ptr in ((80, self.code_addr), (56, stub_acquire)):
+                    sa = vt[name] + slot_off
+                    orig = self._read_qword(sa)
+                    op = wintypes.DWORD()
+                    if not kernel32.VirtualProtectEx(h, sa, 8, 0x04, ctypes.byref(op)):
+                        raise RuntimeError("VirtualProtectEx 失败（错误码 %d）" % ctypes.get_last_error())
+                    self._wpm(sa, struct.pack("<Q", new_ptr))
+                    rst = wintypes.DWORD()
+                    kernel32.VirtualProtectEx(h, sa, 8, op.value, ctypes.byref(rst))
+                    self.patched.append((sa, orig, op.value))
             # 让后台游戏以为自己在前台（否则它不处理右键拖动转镜头），
             # 同时屏蔽它去裁剪/移动真实光标，避免影响前台窗口操作。
             self._install_iat_hooks(hwnd, h)
@@ -1269,11 +1459,11 @@ class InjectedClient:
                     kernel32.VirtualProtectEx(h, addr, 8, op, ctypes.byref(rst))
             except Exception:
                 pass
-        for sa, op in self.patched:
+        for sa, orig, op in self.patched:
             cur = wintypes.DWORD()
             try:
                 if kernel32.VirtualProtectEx(h, sa, 8, 0x04, ctypes.byref(cur)):
-                    kernel32.WriteProcessMemory(h, sa, struct.pack("<Q", self.vt["slot10"]), 8, ctypes.byref(n))
+                    kernel32.WriteProcessMemory(h, sa, struct.pack("<Q", orig), 8, ctypes.byref(n))
                     rst = wintypes.DWORD()
                     kernel32.VirtualProtectEx(h, sa, 8, op, ctypes.byref(rst))
             except Exception:
@@ -1315,13 +1505,16 @@ class SyncEngine:
         self._clients = {}  # hwnd -> InjectedClient（仅鼠标同步工作线程访问）
         self._fg_rbutton_down = False
         self._inject_fail_until = {}
+        self._inject_delay_until = {}
         self._raw_events = collections.deque(maxlen=4096)
         self._raw_thread = None
         self._raw_hwnd = None
         self._raw_wp = None
         self._raw_ready = threading.Event()
         self._last_fg = None
-        self._raw_move_px = 0  # Raw Input 累计位移量（看门狗判断光标是否被钉死/抖动）
+        self._raw_move_px = 0  # Raw Input 累计绝对位移量（看门狗诊断用）
+        self._raw_dx = 0       # Raw Input 累计水平净位移（区分方向性移动与来回抖动）
+        self._raw_dy = 0       # Raw Input 累计垂直净位移
         self._watchdog_thread = None
 
         self._last_down = {}  # 物理键盘当前按住的键：vk -> (scan, ext, sys_key)
@@ -2229,6 +2422,10 @@ class SyncEngine:
         for h in list(self._clients.keys()):
             if h not in desired:
                 self._remove_client(h)
+                self._inject_delay_until.pop(h, None)
+        for h in list(self._inject_delay_until.keys()):
+            if h not in desired:
+                self._inject_delay_until.pop(h, None)
 
         # 注入缺少的后台客户端（失败后退避 2 秒重试）
         now = time.perf_counter()
@@ -2237,18 +2434,28 @@ class SyncEngine:
                 continue
             if self._inject_fail_until.get(h, 0.0) > now:
                 continue
+            due = self._inject_delay_until.get(h)
+            if due is None:
+                # 刚切换前台时，先让刚变成后台的游戏处理失焦并释放 DirectInput 独占鼠标，
+                # 稍后再注入伪造前台/伪 Acquire 补丁，避免光标被独占冻结。
+                self._inject_delay_until[h] = now + 0.30
+                continue
+            if now < due:
+                continue
             try:
                 vt = discover_dinput_vtables()
                 c = InjectedClient(h, window_pid(h), vt)
                 self._clients[h] = c
                 c.set_role("feed")
                 self._inject_fail_until.pop(h, None)
+                self._inject_delay_until.pop(h, None)
                 patch_txt = "，".join("%s %d 项" % it for it in getattr(c, "iat_summary", [])) or "无"
                 self.log("原生鼠标同步：已注入后台窗口 PID %d（IAT 补丁：%s）" % (c.pid, patch_txt))
                 diag_log("注入后台窗口 PID %d：IAT 补丁 %s；前台=%s" % (
                     c.pid, patch_txt, describe_hwnd(fg)))
             except Exception as e:
                 self._inject_fail_until[h] = now + 2.0
+                self._inject_delay_until.pop(h, None)
                 self.log("鼠标视角同步注入失败（窗口 PID %d）：%s" % (window_pid(h), e))
 
         feeds = [c for c in self._clients.values() if c.role == "feed"]
@@ -2309,6 +2516,7 @@ class SyncEngine:
             self._remove_client(h, release_msg=True)
         self._fg_rbutton_down = False
         self._inject_fail_until.clear()
+        self._inject_delay_until.clear()
 
     # ---------- 鼠标异常看门狗（检测光标被钉死/抖动/裁剪并抓取诊断快照） ----------
     def _diag_dump(self, reason):
@@ -2326,8 +2534,8 @@ class SyncEngine:
                 targets = list(self.targets)
             lines.append("前台窗口: %s" % describe_hwnd(fg))
             lines.append("前台抓取窗口: %s" % describe_hwnd(get_fg_capture_hwnd()))
-            lines.append("光标位置: (%d,%d)  裁剪区: %s  工作区: %s  虚拟屏幕: %s" % (
-                pt.x, pt.y, clip, get_work_area(), get_virtual_screen_rect()))
+            lines.append("光标位置: (%d,%d)  光标可见: %s  裁剪区: %s  工作区: %s  虚拟屏幕: %s" % (
+                pt.x, pt.y, cursor_showing(), clip, get_work_area(), get_virtual_screen_rect()))
             lines.append("引擎状态: 同步=%s 跟随模式=%s 鼠标视角同步=%s 侧键同步=%s 键盘钩子=%s 鼠标钩子=%s Raw监听=%s" % (
                 enabled, follow_mode, sync_mouse, sync_side,
                 bool(self._hhook), bool(self._mouse_hhook),
@@ -2373,8 +2581,10 @@ class SyncEngine:
                 now = time.perf_counter()
                 with self.lock:
                     raw_px = self._raw_move_px
-                samples.append((now, pt.x, pt.y, raw_px))
-                while samples and now - samples[0][0] > 0.40:
+                    raw_dx = self._raw_dx
+                    raw_dy = self._raw_dy
+                samples.append((now, pt.x, pt.y, raw_px, raw_dx, raw_dy))
+                while samples and now - samples[0][0] > WATCHDOG_WINDOW_SEC:
                     samples.popleft()
                 clip = get_clip_rect()
                 work = get_work_area()
@@ -2414,7 +2624,9 @@ class SyncEngine:
                 else:
                     clip_bad_since = 0.0
 
-                # 光标抖动/钉死检测：用户确实在动鼠标（Raw 有位移），但光标几乎不动或来回抖。
+                # 光标抖动/钉死检测：用户确实在朝某方向移动鼠标（Raw 净位移足够大），
+                # 但光标几乎不动或来回抖。高 DPI 鼠标手部微颤、光标贴屏幕边缘被夹紧时
+                # Raw 绝对位移也会累积，但方向抵消或属正常夹紧，由 analyze_cursor_samples 排除。
                 # 仅在同步开启且未按住右键（游戏内右键转镜头会正常锁定/捕获光标）时检测，避免误报。
                 try:
                     rbutton_down = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
@@ -2424,41 +2636,41 @@ class SyncEngine:
                     samples.clear()
                     jitter_episode = False
                 elif len(samples) >= 8:
-                    t0, x0, y0, r0 = samples[0]
-                    tn, xn, yn, rn = samples[-1]
-                    span = tn - t0
-                    raw_delta = rn - r0
-                    if span >= 0.18 and raw_delta >= 80:
-                        path = 0
-                        reversals = 0
-                        last_dir = 0
-                        prev = samples[0]
-                        for s in list(samples)[1:]:
-                            dx = s[1] - prev[1]
-                            dy = s[2] - prev[2]
-                            path += abs(dx) + abs(dy)
-                            if dx:
-                                d = 1 if dx > 0 else -1
-                                if last_dir and d != last_dir:
-                                    reversals += 1
-                                last_dir = d
-                            prev = s
-                        net = ((xn - x0) ** 2 + (yn - y0) ** 2) ** 0.5
-                        stuck = net <= 4 and path <= 40
-                        jitter = reversals >= 6 and net <= 8 and path <= 80
-                        if (stuck or jitter) and not jitter_episode and now - last_jitter_log >= 1.5:
+                    kind, st = analyze_cursor_samples(samples)
+                    if st is not None:
+                        if kind and not jitter_episode and now - last_jitter_log >= 1.5:
                             jitter_episode = True
                             last_jitter_log = now
-                            kind = "光标钉死" if stuck else "光标抖动"
-                            diag_log("检测到%s迹象：Raw位移=%d 光标净位移=%.1f 路径=%.1f 反向=%d 采样时长=%.2fs cursor=(%d,%d) clip=%s" % (
-                                kind, raw_delta, net, path, reversals, span, xn, yn, clip))
-                            self._diag_dump("疑似%s" % kind)
-                            self.log("异常检测：疑似%s（详情已写入 keysync_diag.log）" % kind)
-                            release_cursor_clip()
-                        elif raw_delta < 20 or net > 12:
+                            label = "光标钉死" if kind == "stuck" else "光标抖动"
+                            diag_log("检测到%s迹象：Raw位移=%d(净=%.0f) 光标净位移=%.1f 路径=%.1f 反向=%d 采样时长=%.2fs cursor=(%d,%d) 光标可见=%s clip=%s" % (
+                                label, st["raw_delta"], st["raw_net"], st["net"], st["path"],
+                                st["reversals"], st["span"], st["x"], st["y"],
+                                st.get("cursor_showing"), clip))
+                            self._diag_dump("疑似%s" % label)
+                            self.log("异常检测：检测到%s，正在自动恢复（停止同步并还原后台进程；如仍无法移动鼠标请按 Ctrl+Alt+Del）" % label)
+                            self._recover_from_cursor_lock()
+                        elif not kind and (
+                                st["at_edge"] or st["raw_net"] < WATCHDOG_MIN_RAW_NET * 0.5
+                                or st["net"] > 12):
                             jitter_episode = False
             except Exception as e:
                 diag_log("看门狗异常：%s" % e)
+
+    def _recover_from_cursor_lock(self):
+        """看门狗确认光标被锁定/抖动时自动恢复：停止同步、还原后台注入并尝试让外部窗口释放鼠标。"""
+        try:
+            with self.lock:
+                targets = list(self.targets)
+            self.set_enabled(False)
+            fg = user32.GetForegroundWindow()
+            for h in targets:
+                if h != fg:
+                    release_window_mouse(h)
+            release_cursor_clip()
+            self.events.put(("sync_auto_stopped",))
+            diag_log("已执行光标锁定自动恢复：停止同步并还原后台注入")
+        except Exception as e:
+            diag_log("光标锁定自动恢复异常：%s" % e)
 
     def _release_client_rbutton(self, c):
         """结束该后台窗口上可能残留的右键拖动（发抬起消息 + 喂抬起事件）。"""
@@ -2556,6 +2768,8 @@ class SyncEngine:
                         if self._running:
                             with self.lock:
                                 self._raw_move_px += abs(dx) + abs(dy)
+                                self._raw_dx += dx
+                                self._raw_dy += dy
                                 if len(self._raw_events) < 4000:
                                     self._raw_events.append((us_flags, dx, dy, bdata, bflags))
             except Exception:
@@ -2686,7 +2900,7 @@ def guide_text():
 4. 运行日志同时写入程序目录 keysync.log；遇到问题可直接提供该文件。
 
 【跟随模式】
-1. 在小号客户端新建宏，比如：/follow <2>（<1> 指向自己，需按队伍中主号所在位次选择，如 <2>~<8>；也可改 /follow <t>，需小号先选中主号），拖到小号热键栏并绑定一个快捷键（如 F12）；然后打开猫分身“⚙ 键位设置 → 基础快捷键”，把“跟随宏键”设为与游戏里该宏相同的按键（默认 F12；主号不要绑这个宏）。
+1. 在主界面跟随模式引导条点击“复制跟随宏”，或打开“⚙ 键位设置 → 基础快捷键 → 跟随宏键”点击“复制宏”，得到三行模板：/micon 跟随 pet、/follow <2>、/follow <t>；粘贴到小号客户端新建的宏并拖到小号热键栏绑定一个快捷键（如 F12）；再回到“⚙ 键位设置 → 基础快捷键”，把“跟随宏键”录制为与游戏里该宏相同的按键（默认 F12；主号不要绑这个宏）。<1> 指向自己，/follow <2> 需按队伍中主号所在位次选择 <2>~<8>；/follow <t> 需小号先选中主号；跟随模式仍会进行多人测试、后续可能调整。
 2. 同步开启且主号在前台时按“跟随模式”快捷键（主界面按钮显示同一快捷键），或点击主界面“跟随模式”按钮（未同步时点击会提示先开始同步）：程序暂停键盘与鼠标侧键转发（避免打断 /follow），但鼠标视角与滚轮继续同步；同时向后台小号发送一次跟随宏键。跟随模式的多人与不同队伍位次场景仍在测试中，引导中的 <2> 仅为举例，请按实际队伍位次选择。
 3. 到达目的地后再按一次跟随模式快捷键恢复完整同步；小号会在收到移动/技能输入时自然停止跟随。
 4. 跟随放行单键：空格（跳跃）固定继续同步；另有 5 个自定义槽位（可在“键位设置 → 跟随放行单键”中绑定疾跑等不打断跟随的技能键），支持单键或 Ctrl/Alt/Shift 组合键（例如 Ctrl+Space）。
@@ -2770,21 +2984,32 @@ class Card(tk.Canvas):
         self._win = self.create_window(padx, pady, window=self.body, anchor="nw")
         self.body.bind("<Configure>", self._sync_height)
         self.bind("<Configure>", self._on_resize)
+        try:
+            self.after_idle(lambda: self._apply_body_width())
+        except Exception:
+            pass
+
+    def _apply_body_width(self, canvas_width=None):
+        """强制内部 body 宽度跟随 Canvas 可视宽度，不让长文本按请求宽度横向撑出卡片。"""
+        try:
+            w = canvas_width if canvas_width is not None else self.winfo_width()
+            if w > 1:
+                self.itemconfigure(self._win, width=max(1, w - 2 * self._padx))
+        except Exception:
+            pass
 
     def _sync_height(self, _e=None):
         try:
+            self._apply_body_width()
             h = self.body.winfo_reqheight() + 2 * self._pady
-            if int(self.cget("height")) != h:
+            if int(str(self.cget("height"))) != h:
                 self.configure(height=h)
         except Exception:
             pass
         self._redraw()
 
     def _on_resize(self, e):
-        try:
-            self.itemconfigure(self._win, width=max(10, e.width - 2 * self._padx))
-        except Exception:
-            pass
+        self._apply_body_width(e.width)
         self._redraw()
 
     def _redraw(self):
@@ -2861,17 +3086,45 @@ class Toggle(tk.Canvas):
         self.create_oval(x, pad, x + d, h - pad, fill="#ffffff", outline="")
 
 
-def bind_wraplength(label, container, margin=0):
-    """让 label 的 wraplength 随容器宽度变化，窄窗口下自动换行不截断。"""
+def bind_wraplength(label, container, margin=0, initial=None, cap_container=None, cap_margin=0):
+    """让 label 的 wraplength 随容器宽度变化，窄窗口下自动换行不截断。
+
+    - cget("wraplength") 在部分 Python/Tk 版本返回 Tcl_Obj，必须用 str() 再转数值，
+      否则旧实现会静默异常导致 wraplength 一直为 0（长文本被裁剪的根因）；
+    - initial：初始安全换行宽度（缺省 scale_px(180)）；
+    - cap_container/cap_margin：可选的可视宽度上限，避免容器宽度异常撑大时不收敛。
+    """
+    def _safe_int(v):
+        try:
+            return int(float(str(v).strip() or 0))
+        except Exception:
+            return 0
+
     def _update(_e=None):
         try:
-            w = container.winfo_width() - scale_px(margin)
-            if w > scale_px(80):
+            if not label.winfo_exists():
+                return
+            cur = _safe_int(label.cget("wraplength"))
+            if cur <= 0:
+                label.configure(wraplength=scale_px(180) if initial is None else initial)
+            cw = container.winfo_width()
+            if cw <= 1:
+                return
+            w = cw - scale_px(margin)
+            if cap_container is not None:
+                try:
+                    cap_w = cap_container.winfo_width()
+                    if cap_w > 1:
+                        w = min(w, cap_w - scale_px(cap_margin))
+                except Exception:
+                    pass
+            if w > scale_px(40):
                 label.configure(wraplength=w)
         except Exception:
             pass
     try:
         container.bind("<Configure>", _update, add="+")
+        label.after_idle(_update)
         label.after(30, _update)
     except Exception:
         pass
@@ -2942,7 +3195,7 @@ class KeySettingsDialog:
     HOTKEYS = [
         ("toggle", "开始/停止同步", "开启或关闭按键与鼠标同步。"),
         ("follow", "跟随模式", "主号按此键进入/退出跟随模式；主界面主按钮显示同一快捷键。"),
-        ("macro", "跟随宏键", "先在游戏里用小号建宏，比如：/follow <2>\n拖到快捷栏并绑定一个按键，再把这里设为与游戏内宏相同的按键（默认 F12）；主号不要绑该宏。"),
+        ("macro", "跟随宏键", "先在游戏里用小号建宏并绑定按键，点「复制宏」可直接粘贴；再把这里录制为与游戏内宏相同的按键（主号不要绑该宏）。"),
         ("test", "发送测试键", "未绑定显示“未设置”；绑定后按下会向所有已勾选窗口发送一次 F1 测试键。"),
     ]
 
@@ -2962,6 +3215,8 @@ class KeySettingsDialog:
         self.active_tab = initial_tab
         self.value_labels = {}
         self.record_btns = {}
+        self.follow_copy_btn = None
+        self.follow_copy_hint_lbl = None
         self.wl_buttons = {}
         self.move_buttons = {}
         self.ground_buttons = {}
@@ -3079,27 +3334,40 @@ class KeySettingsDialog:
 
         basic = tk.Frame(card.body, bg=UI_CARD)
         self.tab_frames["basic"] = basic
-        for key, title, sub in self.HOTKEYS:
-            row = tk.Frame(basic, bg=UI_CARD)
-            row.pack(fill="x", pady=5)
-            left = tk.Frame(row, bg=UI_CARD)
-            left.pack(side="left", fill="x", expand=True)
+        basic.grid_columnconfigure(0, weight=1)
+        for row_idx, (key, title, sub) in enumerate(self.HOTKEYS):
+            left = tk.Frame(basic, bg=UI_CARD)
+            left.grid(row=row_idx, column=0, sticky="ew", padx=(0, scale_px(8)), pady=5)
             tk.Label(left, text=title, bg=UI_CARD, fg=UI_TEXT, font=(UI_FONT, 10)).pack(anchor="w")
             if sub:
                 sub_lbl = tk.Label(left, text=sub, bg=UI_CARD, fg=UI_MUTED, font=(UI_FONT, 9),
-                                   justify="left")
-                sub_lbl.pack(anchor="w")
+                                   justify="left", anchor="w", wraplength=scale_px(180))
+                sub_lbl.pack(fill="x", anchor="w")
                 bind_wraplength(sub_lbl, left, margin=4)
-            val = tk.Label(row, text="", bg=UI_CARD, fg=UI_TEXT, font=(UI_FONT, 10, "bold"),
+            val = tk.Label(basic, text="", bg=UI_CARD, fg=UI_TEXT, font=(UI_FONT, 10, "bold"),
                            width=18, anchor="e")
-            val.pack(side="left", padx=(scale_px(8), scale_px(8)))
+            val.grid(row=row_idx, column=1, sticky="e", padx=(scale_px(8), scale_px(8)), pady=5)
             self.value_labels[key] = val
-            b = make_flat_button(row, "录制", lambda k=key: self._begin_record(k),
+            if key == "macro":
+                copy_btn = make_flat_button(basic, "复制宏", self._copy_follow_macro,
+                                            "secondary", font=(UI_FONT, 9), padx=8, pady=4)
+                copy_btn.grid(row=row_idx, column=2, sticky="e", padx=(0, scale_px(4)), pady=5)
+                self.follow_copy_btn = copy_btn
+            else:
+                tk.Frame(basic, bg=UI_CARD, width=scale_px(64), height=1).grid(
+                    row=row_idx, column=2, sticky="e", padx=(0, scale_px(4)))
+            b = make_flat_button(basic, "录制", lambda k=key: self._begin_record(k),
                                  "secondary", font=(UI_FONT, 9), padx=10, pady=4)
-            b.pack(side="left")
+            b.grid(row=row_idx, column=3, sticky="e", padx=(0, scale_px(4)), pady=5)
             self.record_btns[key] = b
-            make_flat_button(row, "清除", lambda k=key: self._clear_binding(k),
-                             "ghost", font=(UI_FONT, 9), padx=8, pady=4).pack(side="left", padx=(4, 0))
+            clear_btn = make_flat_button(basic, "清除", lambda k=key: self._clear_binding(k),
+                                         "ghost", font=(UI_FONT, 9), padx=8, pady=4)
+            clear_btn.grid(row=row_idx, column=4, sticky="e", pady=5)
+        self.follow_copy_hint_lbl = tk.Label(basic, text="", bg=UI_CARD, fg=UI_SUCCESS,
+                                             font=(UI_FONT, 9), justify="left", anchor="w")
+        self.follow_copy_hint_lbl.grid(row=len(self.HOTKEYS), column=0, columnspan=5, sticky="ew",
+                                       pady=(scale_px(2), 0))
+        bind_wraplength(self.follow_copy_hint_lbl, basic, margin=4)
 
         wl_tab = tk.Frame(card.body, bg=UI_CARD)
         self.tab_frames["whitelist"] = wl_tab
@@ -3477,6 +3745,17 @@ class KeySettingsDialog:
             self.ground_ph_vars[i].set("<%s>" % normalize_ground_placeholder(slot.get("placeholder")))
             self.ground_pt_vars[i].set(bool(slot.get("passthrough", True)))
 
+    def _copy_follow_macro(self):
+        def done():
+            try:
+                if self.follow_copy_hint_lbl is not None and self.follow_copy_hint_lbl.winfo_exists():
+                    self.follow_copy_hint_lbl.configure(text=FOLLOW_MACRO_COPY_HINT)
+            except Exception:
+                pass
+            self._set_status(FOLLOW_MACRO_COPY_HINT, UI_SUCCESS)
+        copy_follow_macro(self.top, self.follow_copy_btn, self.app._append_log,
+                          restore_text="复制宏", on_done=done)
+
     def _copy_ground_macro(self, idx):
         self._sync_ground_draft_from_vars(idx)
         slot = self.draft["ground"][idx]
@@ -3617,6 +3896,7 @@ class App:
         self.follow_tip_dismissed = bool(cfg.get("follow_tip_dismissed", False))
         self._tip_hidden_session = False
         self._tip_shown = False
+        self._follow_tip_copied = False
         self.engine.set_hotkeys(
             self.hotkey_mods, self.hotkey_vk,
             self.follow_hotkey_mods, self.follow_hotkey_vk,
@@ -3658,6 +3938,8 @@ class App:
         self.ground_summary_var = tk.StringVar(value="")
         self.state_hint_var = tk.StringVar(value="")
         self.follow_tip_text_var = tk.StringVar(value="")
+        self.follow_tip_status_var = tk.StringVar(value="")
+        self.follow_tip_next_var = tk.StringVar(value="")
         self._refresh_wl_summary()
         self._refresh_ground_summary()
 
@@ -4037,28 +4319,61 @@ class App:
         # ---------- 跟随模式引导条（首次启动/未同步时显示，可关闭） ----------
         self.follow_tip_card = Card(container, pady=10, bg=UI_TIP_BG, border=UI_TIP_BORDER)
         tip = self.follow_tip_card.body
-        tk.Label(tip, text="ⓘ", bg=UI_TIP_BG, fg=UI_PRIMARY,
-                 font=(UI_FONT, 11, "bold")).pack(side="left", padx=(0, scale_px(6)),
-                                                  anchor="n", pady=(scale_px(1), 0))
-        tip_mid = tk.Frame(tip, bg=UI_TIP_BG)
+        tip_top = tk.Frame(tip, bg=UI_TIP_BG)
+        tip_top.pack(fill="x")
+        tip_icon = tk.Label(tip_top, text="ⓘ", bg=UI_TIP_BG, fg=UI_PRIMARY,
+                            font=(UI_FONT, 11, "bold"))
+        tip_icon.pack(side="left", padx=(0, scale_px(6)), anchor="n", pady=(scale_px(1), 0))
+        tip_mid = tk.Frame(tip_top, bg=UI_TIP_BG)
         tip_mid.pack(side="left", fill="x", expand=True)
         tk.Label(tip_mid, text="跟随模式引导", bg=UI_TIP_BG, fg=UI_PRIMARY,
                  font=(UI_FONT, 10, "bold")).pack(anchor="w")
+        # 初始安全 wraplength 避免长文本在首次布局前把 Card.body / tip_mid 请求宽度撑大；
+        # 绑定到 tip（Card.body，宽度由 Card 强制等于卡片可视宽度）并预留 ⓘ 图标与边距。
+        tip_wrap_init = scale_px(300)
         tip_text_lbl = tk.Label(tip_mid, textvariable=self.follow_tip_text_var, bg=UI_TIP_BG, fg=UI_TEXT,
-                                font=(UI_FONT, 9), justify="left", anchor="w")
+                                font=(UI_FONT, 9), justify="left", anchor="w",
+                                wraplength=tip_wrap_init)
         tip_text_lbl.pack(fill="x", anchor="w", pady=(scale_px(1), 0))
-        bind_wraplength(tip_text_lbl, tip_mid, margin=4)
+        bind_wraplength(tip_text_lbl, tip, margin=36, initial=tip_wrap_init, cap_container=tip, cap_margin=36)
+        tip_status_lbl = tk.Label(tip_mid, textvariable=self.follow_tip_status_var, bg=UI_TIP_BG,
+                                  fg=UI_PRIMARY, font=(UI_FONT, 9, "bold"), justify="left", anchor="w",
+                                  wraplength=tip_wrap_init)
+        tip_status_lbl.pack(fill="x", anchor="w", pady=(scale_px(4), 0))
+        bind_wraplength(tip_status_lbl, tip, margin=36, initial=tip_wrap_init, cap_container=tip, cap_margin=36)
+        tip_next_lbl = tk.Label(tip_mid, textvariable=self.follow_tip_next_var, bg=UI_TIP_BG,
+                                fg=UI_PRIMARY_DARK, font=(UI_FONT, 9, "bold"), justify="left", anchor="w",
+                                wraplength=tip_wrap_init)
+        bind_wraplength(tip_next_lbl, tip, margin=36, initial=tip_wrap_init, cap_container=tip, cap_margin=36)
+        self.follow_tip_text_lbl = tip_text_lbl
+        self.follow_tip_status_lbl = tip_status_lbl
+        self.follow_tip_next_lbl = tip_next_lbl
         tip_btns = tk.Frame(tip, bg=UI_TIP_BG)
-        tip_btns.pack(side="right", anchor="n", padx=(scale_px(8), 0))
+        tip_btns.pack(fill="x", pady=(scale_px(6), 0))
+        self.follow_copy_btn = tk.Button(
+            tip_btns, text="复制跟随宏", command=self._copy_follow_macro_from_tip,
+            font=(UI_FONT, 9), bg="#ffffff", fg=UI_PRIMARY, activebackground="#f1f5f9",
+            activeforeground=UI_PRIMARY, relief="flat", bd=0, highlightthickness=1,
+            highlightbackground="#bfdbfe", padx=scale_px(10), pady=scale_px(4), cursor="hand2",
+            takefocus=0)
+        self.follow_copy_btn.grid(row=0, column=0, sticky="w", padx=(0, scale_px(4)))
+        self.follow_settings_btn = tk.Button(
+            tip_btns, text="打开键位设置", command=lambda: self._open_key_settings("basic"),
+            font=(UI_FONT, 9), bg="#ffffff", fg=UI_PRIMARY, activebackground="#f1f5f9",
+            activeforeground=UI_PRIMARY, relief="flat", bd=0, highlightthickness=1,
+            highlightbackground="#bfdbfe", padx=scale_px(10), pady=scale_px(4), cursor="hand2",
+            takefocus=0)
+        self.follow_settings_btn.grid(row=0, column=1, sticky="w", padx=(0, scale_px(4)))
         tk.Button(tip_btns, text="知道了", command=lambda: self._dismiss_follow_tip(False),
                   font=(UI_FONT, 9), bg="#ffffff", fg=UI_TEXT, activebackground="#f1f5f9",
                   activeforeground=UI_TEXT, relief="flat", bd=0, highlightthickness=1,
                   highlightbackground="#bfdbfe", padx=scale_px(10), pady=scale_px(4), cursor="hand2",
-                  takefocus=0).pack(side="left", padx=(0, scale_px(4)))
+                  takefocus=0).grid(row=0, column=2, sticky="w", padx=(0, scale_px(4)))
         tk.Button(tip_btns, text="不再提示", command=lambda: self._dismiss_follow_tip(True),
                   font=(UI_FONT, 9), bg=UI_TIP_BG, fg=UI_PRIMARY, activebackground="#dbeafe",
                   activeforeground=UI_PRIMARY, relief="flat", bd=0, highlightthickness=0,
-                  padx=scale_px(8), pady=scale_px(4), cursor="hand2", takefocus=0).pack(side="left")
+                  padx=scale_px(8), pady=scale_px(4), cursor="hand2", takefocus=0).grid(
+                      row=0, column=3, sticky="w")
 
         # ---------- 核心操作区 ----------
         self.act_card = Card(container)
@@ -4329,14 +4644,59 @@ class App:
 
     def _refresh_follow_tip_text(self):
         hk_follow = format_binding(self.follow_hotkey_mods, self.follow_hotkey_vk)
-        self.follow_tip_text_var.set(
-            "主号前台正常操作，小号只执行跟随宏与移动键。开始同步后按 %s 或点上方“跟随模式”按钮开启。" % hk_follow)
+        hk_macro = format_binding(self.follow_macro_mods, self.follow_macro_vk)
+        # 拆成两行短句，避免超长 → 串在窄卡片里换行后糊成一团
+        steps = ("① 复制跟随宏 → ② 小号粘贴到游戏宏并绑定热键 → ③ 在「键位设置」录制跟随宏键\n"
+                 "④ 设置「跟随模式」快捷键 → ⑤ 开启同步后按跟随模式键")
+        macro_set = bool(self.follow_macro_vk)
+        follow_set = bool(self.follow_hotkey_vk)
+        if not macro_set:
+            status = "当前尚未设置「跟随宏键」：请先复制宏并在小号游戏内绑定，再回来录制「跟随宏键」。"
+        elif not follow_set:
+            status = "当前跟随宏键：%s；下一步请设置「跟随模式」快捷键。" % hk_macro
+        else:
+            status = "已就绪：跟随宏键 %s，跟随模式键 %s。开启同步后按跟随模式键即可进入跟随模式。" % (
+                hk_macro, hk_follow)
+        self.follow_tip_text_var.set(steps)
+        self.follow_tip_status_var.set(status)
+        # 下一步提示为空时隐藏 Label，避免空行占位与正文/状态行粘连
+        try:
+            next_lbl = getattr(self, "follow_tip_next_lbl", None)
+            if self._follow_tip_copied:
+                self.follow_tip_next_var.set(FOLLOW_MACRO_TIP_NEXT)
+                if next_lbl is not None and next_lbl.winfo_manager() != "pack":
+                    next_lbl.pack(fill="x", anchor="w", pady=(scale_px(4), 0))
+            else:
+                self.follow_tip_next_var.set("")
+                if next_lbl is not None and next_lbl.winfo_manager() == "pack":
+                    next_lbl.pack_forget()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "follow_copy_btn"):
+                if macro_set:
+                    self.follow_copy_btn.grid_remove()
+                else:
+                    self.follow_copy_btn.grid()
+            # “打开键位设置”始终保留：已就绪时也方便进入修改键位，避免按钮行残缺
+            if hasattr(self, "follow_settings_btn"):
+                self.follow_settings_btn.grid()
+        except Exception:
+            pass
+
+    def _copy_follow_macro_from_tip(self):
+        def done():
+            self._follow_tip_copied = True
+            self._refresh_follow_tip_text()
+        copy_follow_macro(self.root, self.follow_copy_btn, self._append_log,
+                          restore_text="复制跟随宏", on_done=done)
 
     def _refresh_follow_tip(self):
         show = ((not self.follow_tip_dismissed) and (not self._tip_hidden_session)
                 and (not self.engine.enabled) and (not self._compact_mode))
         try:
             if show and not self._tip_shown:
+                self._refresh_follow_tip_text()
                 self.follow_tip_card.pack(fill="x", padx=scale_px(16),
                                           pady=(0, scale_px(8)), before=self.act_card)
                 self._tip_shown = True
@@ -4352,6 +4712,8 @@ class App:
             self._save_config()
         else:
             self._tip_hidden_session = True
+        self._follow_tip_copied = False
+        self._refresh_follow_tip_text()
         self._refresh_follow_tip()
         self._update_state_hint()
 
@@ -4633,6 +4995,7 @@ class App:
         self.engine.set_move_keys(self.move_keys)
         self.engine.set_ground_macros(self.ground_macros)
         self._save_config()
+        self._follow_tip_copied = False
         self._refresh_shortcut_texts()
         wl_desc = "、".join(format_wl_entry(m, v) for m, v in self.follow_whitelist if v) or "无"
         move_desc = "/".join(vk_display_name(v, 0, False) for v in self.move_keys if v) or "无"
@@ -4673,6 +5036,8 @@ class App:
                 elif kind == "toggle_follow":
                     self._toggle_follow()
                 elif kind == "follow_mode":
+                    self._update_toggle_ui()
+                elif kind == "sync_auto_stopped":
                     self._update_toggle_ui()
                 elif kind in ("hotkey_captured", "hotkey_cancel", "hotkey_conflict"):
                     dlg = self.key_dialog

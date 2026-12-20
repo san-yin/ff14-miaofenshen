@@ -6,7 +6,8 @@
   当“使用跟随模式或同步模式时鼠标有概率被钉死在前台窗口、移动时抖动”复现时，
   本程序独立于主程序运行，记录现场信息到同目录的 鼠标卡死检测.log，便于定位根因：
   - 每 15ms 采样光标位置与系统鼠标裁剪区（GetClipCursor）；
-  - 用独立隐藏窗口的 Raw Input 统计真实鼠标位移，判断“鼠标在动但光标不动/来回抖”；
+  - 用独立隐藏窗口的 Raw Input 统计真实鼠标位移，判断“鼠标在动但光标不动/来回抖”
+    （与主程序共用 analyze_cursor_samples：要求方向一致的 Raw 净位移足够大，并排除光标贴屏幕边缘正常夹紧）；
   - 记录当前前台窗口、前台线程抓取窗口（SetCapture）、所有 FF14 窗口区域；
   - 读取每个 FF14 进程的 ffxiv_dx11.exe 与 dinput8.dll 的 IAT 槽，标记 6 个光标/捕获 API
     当前是“真实调用”还是“已被主程序补丁拦截”；
@@ -60,13 +61,15 @@ def log(msg):
 # -------------------- Raw Input 独立监听 --------------------
 _raw_lock = threading.Lock()
 _raw_total = 0
+_raw_dx = 0
+_raw_dy = 0
 _raw_hwnd = None
 _raw_wp = None
 _raw_ready = threading.Event()
 
 
 def _raw_proc(hwnd, msg, wparam, lparam):
-    global _raw_total
+    global _raw_total, _raw_dx, _raw_dy
     if msg == ks.WM_INPUT:
         try:
             buf = (ctypes.c_ubyte * 48)()
@@ -78,6 +81,8 @@ def _raw_proc(hwnd, msg, wparam, lparam):
                     dx, dy = struct.unpack_from("<ii", raw, 36)
                     with _raw_lock:
                         _raw_total += abs(dx) + abs(dy)
+                        _raw_dx += dx
+                        _raw_dy += dy
         except Exception:
             pass
         return 0
@@ -221,44 +226,20 @@ class Sampler:
         self.last_jitter_log = 0.0
         self.last_hb = 0.0
 
-    def stats(self):
-        if len(self.samples) < 2:
-            return None
-        t0, x0, y0, r0 = self.samples[0]
-        tn, xn, yn, rn = self.samples[-1]
-        path = 0
-        reversals = 0
-        last_dir = 0
-        prev = self.samples[0]
-        for s in list(self.samples)[1:]:
-            dx = s[1] - prev[1]
-            dy = s[2] - prev[2]
-            path += abs(dx) + abs(dy)
-            if dx:
-                d = 1 if dx > 0 else -1
-                if last_dir and d != last_dir:
-                    reversals += 1
-                last_dir = d
-            prev = s
-        net = ((xn - x0) ** 2 + (yn - y0) ** 2) ** 0.5
-        return {
-            "span": tn - t0, "raw_delta": rn - r0, "path": path,
-            "net": net, "reversals": reversals, "x": xn, "y": yn,
-        }
-
     def dump(self, reason, st=None):
         try:
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             clip = ks.get_clip_rect()
             log("---- 现场快照：%s ----" % reason)
-            log("光标位置=(%d,%d) 裁剪区=%s 工作区=%s 虚拟屏幕=%s" % (
-                pt.x, pt.y, clip, ks.get_work_area(), ks.get_virtual_screen_rect()))
+            log("光标位置=(%d,%d) 光标可见=%s 裁剪区=%s 工作区=%s 虚拟屏幕=%s" % (
+                pt.x, pt.y, ks.cursor_showing(), clip, ks.get_work_area(), ks.get_virtual_screen_rect()))
             log("前台窗口: %s" % ks.describe_hwnd(user32.GetForegroundWindow()))
             log("前台抓取窗口(SetCapture): %s" % ks.describe_hwnd(ks.get_fg_capture_hwnd()))
             if st:
-                log("采样统计: Raw位移=%dpx 光标净位移=%.1fpx 路径=%.1fpx 反向=%d 时长=%.2fs" % (
-                    st["raw_delta"], st["net"], st["path"], st["reversals"], st["span"]))
+                log("采样统计: Raw位移=%dpx(净=%.0fpx) 光标净位移=%.1fpx 路径=%.1fpx 反向=%d 时长=%.2fs" % (
+                    st["raw_delta"], st["raw_net"], st["net"], st["path"],
+                    st["reversals"], st["span"]))
             for h, pid, title in ks.enumerate_ffxiv_windows():
                 rc = wintypes.RECT()
                 user32.GetWindowRect(h, ctypes.byref(rc))
@@ -277,8 +258,10 @@ class Sampler:
         now = time.perf_counter()
         with _raw_lock:
             raw_total = _raw_total
-        self.samples.append((now, pt.x, pt.y, raw_total))
-        while self.samples and now - self.samples[0][0] > 0.40:
+            raw_dx = _raw_dx
+            raw_dy = _raw_dy
+        self.samples.append((now, pt.x, pt.y, raw_total, raw_dx, raw_dy))
+        while self.samples and now - self.samples[0][0] > ks.WATCHDOG_WINDOW_SEC:
             self.samples.popleft()
         clip = ks.get_clip_rect()
         work = ks.get_work_area()
@@ -314,23 +297,23 @@ class Sampler:
         else:
             self.clip_bad_since = 0.0
 
-        st = self.stats()
+        kind, st = ks.analyze_cursor_samples(self.samples)
         rbutton_down = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
         if rbutton_down:
             # 按住右键时游戏可能正常捕获/锁定光标用于转镜头，此时不判为钉死
             self.jitter_episode = False
-        elif st and st["span"] >= 0.18 and st["raw_delta"] >= 80:
-            stuck = st["net"] <= 4 and st["path"] <= 40
-            jitter = st["reversals"] >= 6 and st["net"] <= 8 and st["path"] <= 80
-            if (stuck or jitter) and not self.jitter_episode and now - self.last_jitter_log >= 1.5:
+        elif st is not None:
+            if kind and not self.jitter_episode and now - self.last_jitter_log >= 1.5:
                 self.jitter_episode = True
                 self.last_jitter_log = now
-                log("检测到%s迹象：Raw位移=%dpx 光标净位移=%.1fpx 路径=%.1fpx 反向=%d 时长=%.2fs" % (
-                    "光标钉死" if stuck else "光标抖动",
-                    st["raw_delta"], st["net"], st["path"], st["reversals"], st["span"]))
-                self.dump("疑似%s" % ("光标钉死" if stuck else "光标抖动"), st)
-                ks.release_cursor_clip()
-            elif st["raw_delta"] < 20 or st["net"] > 12:
+                label = "光标钉死" if kind == "stuck" else "光标抖动"
+                log("检测到%s迹象：Raw位移=%dpx(净=%.0fpx) 光标净位移=%.1fpx 路径=%.1fpx 反向=%d 时长=%.2fs" % (
+                    label, st["raw_delta"], st["raw_net"], st["net"], st["path"],
+                    st["reversals"], st["span"]))
+                self.dump("疑似%s" % label, st)
+            elif not kind and (
+                    st["at_edge"] or st["raw_net"] < ks.WATCHDOG_MIN_RAW_NET * 0.5
+                    or st["net"] > 12):
                 self.jitter_episode = False
 
         if now - self.last_hb >= 15.0:
