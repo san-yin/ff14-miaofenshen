@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
-# 狒狒猫分身 v1.10.3 —— 作者：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐
-"""FF14 双开按键同步
+# 狒狒猫分身 v2.1.2 —— 作者：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐
+"""FF14 双开按键同步与坐标自动校准
 
 同一台电脑双开 FF14 时，把当前最前面的 FF14 窗口收到的键盘按键、鼠标侧键、
 以及右键拖动的镜头移动/滚轮缩放同步发送给其他勾选的 FF14 窗口。
 - 键盘、组合键、鼠标侧键：通过后台窗口消息发送，不抢焦点；
 - 鼠标视角/滚轮：对游戏进程做轻量 DirectInput 注入（只挂 GetDeviceData），
-  把前台真实鼠标事件原样转发给后台窗口；关闭同步/退出程序时自动恢复。
+  把前台真实鼠标事件原样转发给后台窗口；关闭同步/退出程序时自动恢复；
+- v2.1.2 自动校准：通过只读方式读取各客户端角色坐标/镜头/地图（OpenProcess +
+  ReadProcessMemory，不写入游戏内存），偏差超阈值时短暂接管跟随者走位纠偏，
+  支持短距直线与远距沿主号轨迹追赶，卡住/无轨迹提示手动；旧版跟随宏模式保留为回退。
 纯 Python 标准库实现（ctypes + tkinter），无需安装第三方依赖。
 """
 
@@ -16,6 +19,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import faulthandler
 import json
+import math
 import os
 import queue
 import re
@@ -54,7 +58,7 @@ def release_cursor_clip():
 
 # -------------------- 程序信息 --------------------
 APP_NAME = "狒狒猫分身"
-APP_VERSION = "v1.10.3"
+APP_VERSION = "v2.1.2"
 APP_AUTHORS = "三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐"
 APP_LICENSE = "MIT License"
 
@@ -426,6 +430,19 @@ psapi.EnumProcessModules.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_vo
 psapi.EnumProcessModules.restype = wintypes.BOOL
 psapi.GetModuleFileNameExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD]
 psapi.GetModuleFileNameExW.restype = wintypes.DWORD
+
+
+class MODULEINFO(ctypes.Structure):
+    _fields_ = [
+        ("lpBaseOfDll", ctypes.c_void_p),
+        ("SizeOfImage", wintypes.DWORD),
+        ("EntryPoint", ctypes.c_void_p),
+    ]
+
+
+psapi.GetModuleInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.POINTER(MODULEINFO), wintypes.DWORD]
+psapi.GetModuleInformation.restype = wintypes.BOOL
 
 
 # -------------------- 通用工具函数 --------------------
@@ -846,7 +863,32 @@ def default_config():
         "follow_tip_dismissed": False,
         "ground_macros": [],
         "ui_scale": 1.0,
+        "calib_enabled": True,
+        "calib_strategy": "hybrid",
+        "calib_deviation": 3.0,
+        "auto_start_sync": False,
     }
+
+
+CALIB_STRATEGIES = ("hybrid", "direct")
+CALIB_DEFAULT_DEVIATION = 3.0
+CALIB_STRATEGY_LABELS = {"hybrid": "智能（远距沿轨迹）", "direct": "仅直线纠偏"}
+CALIB_LABEL_TO_STRATEGY = {v: k for k, v in CALIB_STRATEGY_LABELS.items()}
+
+
+def normalize_calib_strategy(value):
+    """距离策略：hybrid=智能（近距直线/远距沿主号轨迹），direct=仅直线纠偏。"""
+    return value if value in CALIB_STRATEGIES else "hybrid"
+
+
+def sanitize_calib_deviation(value):
+    try:
+        v = float(value)
+    except Exception:
+        return CALIB_DEFAULT_DEVIATION
+    if v < 1.5 or v > 10.0:
+        return CALIB_DEFAULT_DEVIATION
+    return round(v, 2)
 
 
 def sanitize_whitelist(values):
@@ -1012,6 +1054,14 @@ def load_config():
             cfg["ground_macros"] = sanitize_ground_macros(gm)
         if "ui_scale" in d:
             cfg["ui_scale"] = sanitize_ui_scale(d.get("ui_scale", 1.0))
+        if isinstance(d.get("calib_enabled"), bool):
+            cfg["calib_enabled"] = d["calib_enabled"]
+        if "calib_strategy" in d:
+            cfg["calib_strategy"] = normalize_calib_strategy(d.get("calib_strategy"))
+        if "calib_deviation" in d:
+            cfg["calib_deviation"] = sanitize_calib_deviation(d.get("calib_deviation"))
+        if isinstance(d.get("auto_start_sync"), bool):
+            cfg["auto_start_sync"] = d["auto_start_sync"]
     except Exception:
         pass
     return cfg
@@ -1545,6 +1595,14 @@ class SyncEngine:
         self._held_mods = set()
         self._was_active = False
 
+        # 自动校准（只读坐标 + 短暂接管跟随者走位）
+        self.calib_enabled = True
+        self.calib_strategy = "hybrid"
+        self.calib_deviation = CALIB_DEFAULT_DEVIATION
+        self.calib_status = ""
+        self.calibrating = set()  # 正在被自动校准接管的窗口（仅暂停向这些窗口镜像移动/转向键）
+        self.calibrator = None
+
         self._running = False
         self._hook_thread = None
         self._hook_tid = None
@@ -1565,6 +1623,8 @@ class SyncEngine:
                 winmm.timeBeginPeriod(1)  # 提高 sleep 精度，降低鼠标转发延迟
             except Exception:
                 pass
+        self.calibrator = AutoCalibrator(self)
+        self.calibrator.start()
         self._start_raw_listener()
         self._sync_thread = threading.Thread(target=self._sync_worker_loop, name="keysync-mouse-sync", daemon=True)
         self._sync_thread.start()
@@ -1578,6 +1638,9 @@ class SyncEngine:
 
     def stop(self):
         self._running = False
+        if self.calibrator is not None:
+            self.calibrator.stop()
+            self.calibrator = None
         self.set_enabled(False)
         self._stop_raw_listener()
         self._stop_mouse_hook()
@@ -1618,6 +1681,46 @@ class SyncEngine:
                 return
             self.auto_resume = enabled
         self.log("跟随中按技能等按键自动切回同步已%s" % ("开启" if enabled else "关闭"))
+
+    def set_calib(self, enabled, strategy, deviation):
+        """自动校准配置（界面线程调用）。"""
+        with self.lock:
+            self.calib_enabled = bool(enabled)
+            self.calib_strategy = normalize_calib_strategy(strategy)
+            self.calib_deviation = sanitize_calib_deviation(deviation)
+
+    def begin_calibration(self, hwnd):
+        """校准线程接管某个跟随者：只释放与走位冲突的移动/转向键，其余按键继续镜像。"""
+        to_release = {}
+        with self.lock:
+            keys = self._sent_down.get(hwnd)
+            if keys:
+                for vk in list(keys.keys()):
+                    if vk in CALIB_BLOCKED_VKS:
+                        to_release[vk] = keys.pop(vk)
+                if not keys:
+                    self._sent_down.pop(hwnd, None)
+            self.calibrating.add(hwnd)
+        if to_release:
+            items = [(hwnd, vk, s, e, sy, True) for vk, (s, e, sy) in to_release.items()]
+            self._dispatch_post(items)
+            self.log("自动校准接管走位：已释放窗口 PID %d 的 %d 个移动键" % (
+                window_pid(hwnd), len(items)))
+
+    def end_calibration(self, hwnd):
+        """归还控制：恢复镜像，并补发当前仍按住的键，避免主号按键丢失。"""
+        with self.lock:
+            self.calibrating.discard(hwnd)
+            enabled = self.enabled
+            in_targets = hwnd in self.targets
+            follow = self.follow_mode
+            held = bool(self._last_down)
+        # 仅当同步仍有效且该窗口仍为后台目标时补发，避免停止同步/取消勾选/切成主号后误发按键
+        if enabled and not follow and in_targets and held and user32.GetForegroundWindow() != hwnd:
+            try:
+                self._replay_held_keys([hwnd])
+            except Exception:
+                pass
 
     def set_ground_macros(self, values):
         with self.lock:
@@ -1826,7 +1929,14 @@ class SyncEngine:
             old = set(self.targets)
             self.targets = targets
             removed = old - set(targets)
+            self.calibrating.difference_update(removed)
         for h in removed:
+            cal = self.calibrator
+            if cal is not None:
+                try:
+                    cal.release_window(h, "目标窗口已取消勾选或已关闭")
+                except Exception:
+                    pass
             self._release_target(h, "目标窗口已取消勾选或已关闭")
 
     def set_enabled(self, enabled):
@@ -1858,6 +1968,8 @@ class SyncEngine:
             self._release_all("同步关闭")
             self._release_side_buttons(None, "同步关闭")
             release_cursor_clip()
+            if self.calibrator is not None:
+                self.calibrator.disengage_all("同步关闭")
 
     def _update_mouse_hook(self):
         with self.lock:
@@ -2111,7 +2223,13 @@ class SyncEngine:
                 self._debug_log(vk, scan, ext, items, True)
             return swallow
 
-        dests = [h for h in targets if h != fg and user32.IsWindow(h)]
+        with self.lock:
+            calibrating = set(self.calibrating)
+        if vk in CALIB_BLOCKED_VKS:
+            dests = [h for h in targets if h != fg and h not in calibrating and user32.IsWindow(h)]
+        else:
+            # 技能、跳跃、疾跑、修饰键等在校准接管期间仍照常镜像给跟随者
+            dests = [h for h in targets if h != fg and user32.IsWindow(h)]
         if not dests:
             if ground_slot is not None:
                 name = ground_slot.get("label") or "未命名"
@@ -2301,6 +2419,7 @@ class SyncEngine:
             if self._sent_side:
                 self._release_side_buttons(None, "焦点不在已勾选的游戏窗口")
             return
+        # 校准接管期间照常转发鼠标侧键（通常绑定技能）与同步主号鼠标视角/滚轮
         dests = [h for h in targets if h != fg and user32.IsWindow(h)]
 
         if msg in (WM_XBUTTONDOWN, WM_XBUTTONUP):
@@ -2458,12 +2577,23 @@ class SyncEngine:
                 self._inject_delay_until.pop(h, None)
                 self.log("鼠标视角同步注入失败（窗口 PID %d）：%s" % (window_pid(h), e))
 
+        # 校准接管期间仍同步主号鼠标视角/滚轮与鼠标侧键（与方向键闭环同时工作，先实测是否冲突）
         feeds = [c for c in self._clients.values() if c.role == "feed"]
         if raws:
             self._consume_raw(raws, feeds)
         # 把队列中的事件按游戏轮询节奏喂给后台
         for c in feeds:
             self._feed_client(c)
+
+    @staticmethod
+    def _flush_pending_axes(feeds):
+        for c in feeds:
+            if c.pending_dx:
+                c.queue.append((0, c.pending_dx & 0xFFFFFFFF, None, None))
+                c.pending_dx = 0
+            if c.pending_dy:
+                c.queue.append((4, c.pending_dy & 0xFFFFFFFF, None, None))
+                c.pending_dy = 0
 
     def _consume_raw(self, raws, feeds):
         """把外部 Raw Input 捕获到的鼠标事件转换为后台要喂的 DirectInput 事件。"""
@@ -2488,13 +2618,8 @@ class SyncEngine:
             if bflags & 0x0008:
                 if self._fg_rbutton_down:
                     self._fg_rbutton_down = False
+                    self._flush_pending_axes(feeds)
                     for c in feeds:
-                        if c.pending_dx:
-                            c.queue.append((0, c.pending_dx & 0xFFFFFFFF, None, None))
-                            c.pending_dx = 0
-                        if c.pending_dy:
-                            c.queue.append((4, c.pending_dy & 0xFFFFFFFF, None, None))
-                            c.pending_dy = 0
                         c.queue.append((13, 0x00, None, "rbuttonup"))
                         c.rbutton_sent = False
 
@@ -2627,12 +2752,16 @@ class SyncEngine:
                 # 光标抖动/钉死检测：用户确实在朝某方向移动鼠标（Raw 净位移足够大），
                 # 但光标几乎不动或来回抖。高 DPI 鼠标手部微颤、光标贴屏幕边缘被夹紧时
                 # Raw 绝对位移也会累积，但方向抵消或属正常夹紧，由 analyze_cursor_samples 排除。
-                # 仅在同步开启且未按住右键（游戏内右键转镜头会正常锁定/捕获光标）时检测，避免误报。
+                # 仅在同步开启且未按住左右键（游戏内拖动镜头会正常隐藏/锁定光标）时检测，避免把正常鼠标视角当成钉死。
                 try:
                     rbutton_down = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
                 except Exception:
                     rbutton_down = False
-                if not self.enabled or rbutton_down:
+                try:
+                    lbutton_down = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+                except Exception:
+                    lbutton_down = False
+                if not self.enabled or rbutton_down or lbutton_down:
                     samples.clear()
                     jitter_episode = False
                 elif len(samples) >= 8:
@@ -2892,6 +3021,610 @@ UI_FONT = "Microsoft YaHei UI"
 UI_MONO = "Consolas"
 
 
+# -------------------- 坐标读取（外部只读内存，不写游戏内存） --------------------
+# 特征码与偏移基于 FFXIVClientStructs main，已用当前国服 ffxiv_dx11.exe 实测唯一命中。
+# 游戏更新后若命中数异常，程序会提示并回退为纯镜像同步，不会尝试写入或猜测地址。
+PROCESS_VM_READ = 0x0010
+PROCESS_QUERY_INFORMATION = 0x0400
+
+SIG_CHARACTER_MANAGER = "8B D0 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 8B D0"
+SIG_GAME_MAIN = "48 8D 0D ?? ?? ?? ?? 0F 28 F2 48 89 44 24 ??"
+SIG_CONTROL = "4C 8D 35 ?? ?? ?? ?? 48 8B 09"
+
+OFF_CHAR_MGR_BATTLE_CHARAS = 0x50   # Character* BattleCharas[100]，slot 0 为本地玩家
+OFF_CHARACTER_NAME = 0x30
+OFF_CHARACTER_ENTITY = 0x78
+OFF_CHARACTER_POSITION = 0xB0       # x, y(高度), z 三个 float
+OFF_CHARACTER_ROTATION = 0xC0
+OFF_GAME_MAIN_LOAD_STATE = 0x4100   # 2 = 地图已加载
+OFF_GAME_MAIN_TERRITORY = 0x4108
+OFF_GAME_MAIN_MAP = 0x4120
+OFF_CONTROL_LOCAL_PLAYER = 0x76A0
+OFF_CAMERA_DIR_H = 0x140            # 镜头水平朝向（弧度）
+OFF_CAMERA_DIR_V = 0x144
+OFF_CAMERA_DISTANCE = 0x124
+
+VK_W = 0x57
+VK_LEFT = 0x25
+VK_RIGHT = 0x27
+# 自动校准接管期间由程序自己控制的键（移动与转向）；其余按键（技能/跳跃/疾跑/侧键等）照常镜像
+CALIB_BLOCKED_VKS = frozenset((VK_W, 0x41, 0x53, 0x44, VK_LEFT, VK_RIGHT, 0x26, 0x28))
+
+CALIB_TICK = 0.05          # 校准轮询周期（秒）
+CALIB_STOP_DIST = 0.9      # 到位判定（码）
+CALIB_TURN_START = 0.16    # 开始转向的朝向误差（弧度，约 9°）
+CALIB_TURN_STOP = 0.07     # 停止转向的误差（弧度，约 4°，滞回避免抖动）
+CALIB_TURN_PIVOT = 0.85    # 行走中误差超过该值时先停下原地转向（约 49°）
+CALIB_TURN_WALK_ON = 0.50  # 原地转向后误差降到该值以下即开始边走边微调（约 29°）
+CALIB_TRAIL_GAP = 0.15     # 主号轨迹采样间隔（秒）
+CALIB_TRAIL_MAX_AGE = 25.0  # 轨迹保留时长（秒）
+CALIB_CONNECT_BACKOFF = 15.0  # 特征码/进程连接失败后的重试间隔（秒）
+CALIB_READ_BACKOFF = 3.0      # 读取快照失败后的重连间隔（秒）
+CALIB_SWITCH_GRACE = 0.8      # 切换主号后的稳定期（秒），期间不接管旧主号
+AUTO_START_DELAY_MS = 5000    # 开启“启动时自动开始同步”后，识别到窗口再等待的时间（毫秒）
+
+
+def _wrap_pi(a):
+    """把角度差归一化到 [-π, π]。"""
+    while a > math.pi:
+        a -= 2 * math.pi
+    while a < -math.pi:
+        a += 2 * math.pi
+    return a
+
+
+def _compile_sig(sig):
+    parts = []
+    for p in sig.split():
+        parts.append(b"." if p == "??" else re.escape(bytes([int(p, 16)])))
+    return re.compile(b"".join(parts), re.S)
+
+
+class FF14Memory:
+    """单个 FF14 进程的只读内存视图：解析静态地址并读取角色坐标/镜头/地图。"""
+
+    def __init__(self, pid):
+        self.pid = int(pid)
+        self.handle = kernel32.OpenProcess(
+            PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, False, self.pid)
+        if not self.handle:
+            raise RuntimeError("OpenProcess 失败（错误码 %d），请以管理员身份运行"
+                               % ctypes.get_last_error())
+        found = find_process_module(self.handle, "ffxiv_dx11.exe")
+        if not found:
+            self.close()
+            raise RuntimeError("未找到 ffxiv_dx11.exe 主模块")
+        _path, self.base = found
+        info = MODULEINFO()
+        if not psapi.GetModuleInformation(self.handle, ctypes.c_void_p(self.base),
+                                          ctypes.byref(info), ctypes.sizeof(info)):
+            self.close()
+            raise RuntimeError("GetModuleInformation 失败（错误码 %d）"
+                               % ctypes.get_last_error())
+        self.size = int(info.SizeOfImage)
+        self.character_manager = 0
+        self.game_main = 0
+        self.control = 0
+        self._ready = False
+
+    def close(self):
+        if self.handle:
+            try:
+                kernel32.CloseHandle(self.handle)
+            except Exception:
+                pass
+            self.handle = None
+
+    # ---------- 基础读取 ----------
+    def read(self, addr, size):
+        buf = ctypes.create_string_buffer(size)
+        n = ctypes.c_size_t(0)
+        if not kernel32.ReadProcessMemory(self.handle, ctypes.c_void_p(addr), buf, size,
+                                          ctypes.byref(n)):
+            raise OSError("ReadProcessMemory 0x%X 失败（错误码 %d）"
+                          % (addr, ctypes.get_last_error()))
+        return buf.raw[:n.value]
+
+    def u32(self, addr):
+        return struct.unpack("<I", self.read(addr, 4))[0]
+
+    def f32(self, addr):
+        return struct.unpack("<f", self.read(addr, 4))[0]
+
+    def ptr(self, addr):
+        return struct.unpack("<Q", self.read(addr, 8))[0]
+
+    # ---------- 特征码扫描 ----------
+    def scan(self, sig, chunk=8 * 1024 * 1024):
+        pat = _compile_sig(sig)
+        hits = []
+        overlap = 256
+        tail = b""
+        offset = 0
+        while offset < self.size:
+            n = min(chunk, self.size - offset)
+            try:
+                data = self.read(self.base + offset, n)
+            except OSError:
+                offset += n
+                continue
+            buf = tail + data
+            for m in pat.finditer(buf):
+                hits.append(self.base + offset - len(tail) + m.start())
+            tail = buf[-overlap:]
+            offset += n
+        return hits
+
+    def resolve(self, sig, lea_offset):
+        """解析 RIP 相对 LEA：返回 (命中地址, 目标静态对象地址)。"""
+        hits = self.scan(sig)
+        if len(hits) != 1:
+            raise RuntimeError("特征码命中 %d 处（应为 1 处），游戏可能已更新" % len(hits))
+        hit = hits[0]
+        disp = struct.unpack("<i", self.read(hit + lea_offset + 3, 4))[0]
+        return hit, hit + lea_offset + 7 + disp
+
+    def prepare(self):
+        _h1, self.character_manager = self.resolve(SIG_CHARACTER_MANAGER, 2)
+        _h2, self.game_main = self.resolve(SIG_GAME_MAIN, 0)
+        _h3, self.control = self.resolve(SIG_CONTROL, 0)
+        territory = self.u32(self.game_main + OFF_GAME_MAIN_TERRITORY)
+        if not (0 < territory < 100000):
+            raise RuntimeError("地图 ID 校验失败（读到 %d）" % territory)
+        self._ready = True
+
+    # ---------- 快照 ----------
+    def snapshot(self):
+        if not self._ready:
+            self.prepare()
+        load_state = self.u32(self.game_main + OFF_GAME_MAIN_LOAD_STATE)
+        territory = self.u32(self.game_main + OFF_GAME_MAIN_TERRITORY)
+        map_id = self.u32(self.game_main + OFF_GAME_MAIN_MAP)
+        char_ptr = self.ptr(self.character_manager + OFF_CHAR_MGR_BATTLE_CHARAS)
+        if not char_ptr:
+            return {"ok": False, "reason": "角色列表为空"}
+        pos = struct.unpack("<3f", self.read(char_ptr + OFF_CHARACTER_POSITION, 12))
+        rot = self.f32(char_ptr + OFF_CHARACTER_ROTATION)
+        entity = self.u32(char_ptr + OFF_CHARACTER_ENTITY)
+        dir_h = 0.0
+        cam = 0
+        try:
+            cam = self.ptr(self.control)
+            if cam:
+                dir_h = self.f32(cam + OFF_CAMERA_DIR_H)
+        except OSError:
+            cam = 0
+        if not all(math.isfinite(v) and abs(v) < 50000 for v in pos) or not math.isfinite(dir_h):
+            return {"ok": False, "reason": "坐标数据异常"}
+        return {
+            "ok": True,
+            "pos": pos,
+            "rot": rot,
+            "entity": entity,
+            "dir_h": dir_h,
+            "camera": bool(cam),
+            "territory": territory,
+            "map_id": map_id,
+            "loaded": load_state == 2,
+        }
+
+
+class AutoCalibrator:
+    """自动校准：读取主号与跟随者坐标，偏差超阈值时短暂接管跟随者走位纠偏。"""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self._thread = None
+        self._stop = threading.Event()
+        self._memory = {}   # pid -> FF14Memory
+        self._states = {}   # hwnd -> 状态字典
+        self._trail = collections.deque(maxlen=400)  # 主号轨迹 (t, x, z)
+        self._last_trail = 0.0
+        self._last_msg = 0.0
+        self._last_msg_text = ""
+        self._last_fail = 0.0
+        self._last_fail_text = ""
+        self._last_fg = None       # 上一轮前台窗口，用于切换主号时重置校准状态
+        self._fail_until = {}      # pid -> 连接/读取失败后的下次重试时间
+        self._fail_reason = {}     # pid -> 最近一次失败原因
+        self._blocked = set()      # 已释放的窗口（禁止再向其发送校准按键）
+        self._grace_until = 0.0    # 切换主号后的稳定期截止时间
+        self._main_pos = None      # 主号上一帧坐标（判断主号是否在移动）
+        self._main_move_t = 0.0
+        self._main_stationary = False
+
+    # ---------- 生命周期 ----------
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="keysync-calibrator", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        th = self._thread
+        if th is not None:
+            th.join(1.5)
+        self._thread = None
+        self.disengage_all("")
+        for mem in list(self._memory.values()):
+            try:
+                mem.close()
+            except Exception:
+                pass
+        self._memory.clear()
+        self._states.clear()
+        self._fail_until.clear()
+        self._fail_reason.clear()
+        self._blocked.clear()
+        self._last_fg = None
+
+    # ---------- 主循环 ----------
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                self._tick()
+            except Exception as e:
+                self._log_throttle("自动校准异常：%s" % e)
+            self._stop.wait(CALIB_TICK)
+
+    def _tick(self):
+        eng = self.engine
+        with eng.lock:
+            enabled = bool(eng.enabled and eng.calib_enabled)
+            targets = [h for h in eng.targets if user32.IsWindow(h)]
+            strategy = eng.calib_strategy
+            limit = eng.calib_deviation
+            follow = eng.follow_mode
+        self._blocked.clear()
+        fg = user32.GetForegroundWindow()
+        if fg != self._last_fg:
+            prev_fg = self._last_fg
+            self._last_fg = fg
+            switched_main = prev_fg is not None and prev_fg in targets and fg in targets
+            self.disengage_all("")
+            self._main_pos = None
+            self._main_move_t = 0.0
+            self._main_stationary = False
+            if switched_main:
+                self._grace_until = time.perf_counter() + CALIB_SWITCH_GRACE
+                self._log("自动校准：主号切换为 PID %d，已重置校准状态" % window_pid(fg), force=True)
+        if not enabled or follow or fg not in targets or len(targets) < 2:
+            self.disengage_all("条件不满足")
+            self._set_status("")
+            return
+        main = self._snapshot(fg)
+        if not main or not main.get("ok") or not main.get("loaded") or not main.get("camera"):
+            self.disengage_all("读取主号坐标失败")
+            self._set_status("自动校准不可用：无法读取游戏内存或镜头未就绪（请以管理员身份运行；游戏更新后特征码可能失效）")
+            return
+        now = time.perf_counter()
+        self._update_main_motion(main, now)
+        if now < self._grace_until:
+            self._set_status("")
+            return
+        self._record_trail(main)
+        status = ""
+        for h in targets:
+            if h == fg:
+                continue
+            if user32.IsIconic(h):
+                self._disengage(h, "跟随者窗口已最小化")
+                continue
+            snap = self._snapshot(h)
+            if not snap or not snap.get("ok"):
+                self._disengage(h, "读取跟随者坐标失败")
+                continue
+            if not snap.get("camera"):
+                self._disengage(h, "跟随者镜头未就绪")
+                continue
+            if not snap.get("loaded") or snap["territory"] != main["territory"]:
+                self._disengage(h, "不在同一地图")
+                continue
+            dist = math.hypot(snap["pos"][0] - main["pos"][0],
+                              snap["pos"][2] - main["pos"][2])
+            st = self._state(h)
+            resume_dist = max(1.2, limit * 0.4)
+            if not st["engaged"]:
+                if dist <= limit:
+                    if dist <= resume_dist:
+                        st["cooldown"] = 0.0
+                    continue
+                if now < st["cooldown"]:
+                    continue
+                self._engage(h)
+            elif dist <= resume_dist:
+                self._disengage(h, "已回到阈值内")
+                continue
+            target = (main["pos"][0], main["pos"][2])
+            if strategy == "hybrid" and dist > 10.0:
+                wp = self._waypoint(snap["pos"])
+                if wp is not None:
+                    target = wp
+            self._correct(h, snap, target, now)
+            status = "自动校准中：跟随者偏差 %.1f 码" % dist
+        self._set_status(status)
+
+    def _update_main_motion(self, main, now):
+        """记录主号是否在移动，用于区分“跟着主号跑”和“主号站定时原地打转”。"""
+        p = (main["pos"][0], main["pos"][2])
+        if self._main_pos is None or math.hypot(
+                p[0] - self._main_pos[0], p[1] - self._main_pos[1]) > 0.2:
+            self._main_pos = p
+            self._main_move_t = now
+        self._main_stationary = (now - self._main_move_t) > 0.8
+
+    def _record_trail(self, main):
+        now = time.perf_counter()
+        if now - self._last_trail < CALIB_TRAIL_GAP:
+            return
+        self._last_trail = now
+        p = main["pos"]
+        if self._trail:
+            _t, lx, lz = self._trail[-1]
+            if abs(p[0] - lx) + abs(p[2] - lz) < 0.05:
+                return
+        self._trail.append((now, p[0], p[2]))
+        while self._trail and now - self._trail[0][0] > CALIB_TRAIL_MAX_AGE:
+            self._trail.popleft()
+
+    # ---------- 纠偏动作 ----------
+    def _correct(self, hwnd, snap, target, now):
+        st = self._state(hwnd)
+        if now < st["cooldown"]:
+            self._stop_motion(hwnd, st)
+            self._disengage(hwnd, "")
+            return
+        x, z = snap["pos"][0], snap["pos"][2]
+        dx, dz = target[0] - x, target[1] - z
+        remain = math.hypot(dx, dz)
+        if remain <= CALIB_STOP_DIST:
+            self._stop_motion(hwnd, st)
+            return
+        # 主号站定时，若持续无法靠近目标（被挡、原地打转、视角被外部输入干扰），中止接管避免无限“左右看”
+        last_target = st.get("last_target")
+        if last_target is None or math.hypot(target[0] - last_target[0],
+                                             target[1] - last_target[1]) > 0.5:
+            st["last_target"] = (target[0], target[1])
+            st["best_dist"] = remain
+            st["best_dist_t"] = now
+        elif remain < st["best_dist"] - 0.25:
+            st["best_dist"] = remain
+            st["best_dist_t"] = now
+        if self._main_stationary and now - st["best_dist_t"] > 2.5:
+            self._stop_motion(hwnd, st)
+            st["cooldown"] = now + 4.0
+            self._disengage(hwnd, "")
+            self._log("自动校准：长时间无法靠近目标（可能被地形或其他输入干扰），已归还控制并暂停自动走位 4 秒；请手动挪一下或稍等",
+                      force=True)
+            return
+        desired = math.atan2(-dx, -dz)  # 实测：W 位移方向 = (-sin(DirH), -cos(DirH))
+        err = _wrap_pi(desired - snap["dir_h"])
+
+        # 方向键转向使用滞回阈值，并允许在按住 W 行走时同时微调方向（边走边转）
+        cur_turn = st["turn_key"]
+        if cur_turn:
+            need = 0 if abs(err) <= CALIB_TURN_STOP else (VK_LEFT if err > 0 else VK_RIGHT)
+        else:
+            need = (VK_LEFT if err > 0 else VK_RIGHT) if abs(err) > CALIB_TURN_START else 0
+        if need != cur_turn:
+            if cur_turn:
+                self._key(hwnd, cur_turn, False)
+            if need:
+                self._key(hwnd, need, True)
+            st["turn_key"] = need
+
+        # 只有大角度偏差才停下原地转；小偏差保持 W 连续按住，避免“走一下停一下”
+        if st["w"]:
+            want_walk = abs(err) <= CALIB_TURN_PIVOT
+        else:
+            want_walk = abs(err) <= CALIB_TURN_WALK_ON
+        if want_walk and not st["w"]:
+            self._key(hwnd, VK_W, True)
+            st["w"] = True
+            st["progress_t"] = now
+            st["progress_pos"] = (x, z)
+        elif not want_walk and st["w"]:
+            self._stop_walk(hwnd, st)
+
+        if st["w"] and now - st["progress_t"] >= 1.0:
+            if math.hypot(x - st["progress_pos"][0], z - st["progress_pos"][1]) < 0.30:
+                self._stop_motion(hwnd, st)
+                st["cooldown"] = now + 4.0
+                # 先归还控制（恢复键盘镜像），冷却结束后再由偏差重新触发接管
+                self._disengage(hwnd, "")
+                self._log("自动校准：跟随者被地形挡住，已归还控制并暂停自动走位 4 秒；请手动挪一下或稍等",
+                          force=True)
+            else:
+                st["progress_t"] = now
+                st["progress_pos"] = (x, z)
+
+    def _stop_turn(self, hwnd, st):
+        vk = st.get("turn_key")
+        if vk:
+            self._key(hwnd, vk, False)
+            st["turn_key"] = 0
+
+    def _stop_motion(self, hwnd, st):
+        self._stop_walk(hwnd, st)
+        self._stop_turn(hwnd, st)
+
+    def _stop_walk(self, hwnd, st):
+        if st["w"]:
+            self._key(hwnd, VK_W, False)
+            st["w"] = False
+
+    def _key(self, hwnd, vk, down):
+        if down and hwnd in self._blocked:
+            return
+        if not user32.IsWindow(hwnd):
+            return
+        scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
+        ext = vk in (VK_LEFT, VK_RIGHT, 0x26, 0x28)
+        try:
+            post_key_message(hwnd, vk, scan, ext, False, not down)
+        except Exception:
+            pass
+
+    # ---------- 接管/归还 ----------
+    def _engage(self, hwnd):
+        st = self._state(hwnd)
+        if st["engaged"]:
+            return
+        st["engaged"] = True
+        st["best_dist"] = None
+        st["best_dist_t"] = time.perf_counter()
+        st["last_target"] = None
+        self.engine.begin_calibration(hwnd)
+        self._log("自动校准：跟随者偏差超出阈值，开始短暂接管走位", force=True)
+
+    def _disengage(self, hwnd, reason=""):
+        st = self._state(hwnd)
+        if not st["engaged"]:
+            return
+        self._stop_motion(hwnd, st)
+        st["engaged"] = False
+        self.engine.end_calibration(hwnd)
+        if reason:
+            self._log("自动校准：已归还控制（%s）" % reason, force=True)
+
+    def disengage_all(self, reason=""):
+        for hwnd in list(self._states.keys()):
+            try:
+                self._disengage(hwnd, reason)
+            except Exception:
+                pass
+        self._trail.clear()
+
+    def release_window(self, hwnd, reason=""):
+        """目标窗口被取消勾选或关闭时，立即释放校准按键并移除接管状态。"""
+        self._blocked.add(hwnd)
+        st = self._states.pop(hwnd, None)
+        if st is None:
+            self.engine.end_calibration(hwnd)
+            return
+        self._stop_motion(hwnd, st)
+        was_engaged = st["engaged"]
+        st["engaged"] = False
+        self.engine.end_calibration(hwnd)
+        if was_engaged and reason:
+            self._log("自动校准：已归还控制（%s）" % reason, force=True)
+
+    def _state(self, hwnd):
+        st = self._states.get(hwnd)
+        if st is None:
+            st = {
+                "engaged": False, "w": False, "turn_key": 0,
+                "cooldown": 0.0, "progress_t": 0.0, "progress_pos": (0.0, 0.0),
+                "best_dist": None, "best_dist_t": 0.0, "last_target": None,
+            }
+            self._states[hwnd] = st
+        return st
+
+    # ---------- 读取 ----------
+    def _snapshot(self, hwnd):
+        mem = self._memory_for(hwnd)
+        if mem is None:
+            return None
+        try:
+            return mem.snapshot()
+        except Exception as e:
+            self._log_fail("自动校准：读取坐标失败：%s" % e)
+            try:
+                mem.close()
+            except Exception:
+                pass
+            pid = getattr(mem, "pid", None)
+            if pid:
+                self._memory.pop(pid, None)
+                self._fail_until[pid] = time.perf_counter() + CALIB_READ_BACKOFF
+                self._fail_reason[pid] = str(e)
+            return None
+
+    def _memory_for(self, hwnd):
+        pid = window_pid(hwnd)
+        if not pid:
+            return None
+        mem = self._memory.get(pid)
+        if mem is not None:
+            return mem
+        now = time.perf_counter()
+        until = self._fail_until.get(pid)
+        if until is not None:
+            if now < until:
+                return None
+            self._fail_until.pop(pid, None)
+            self._fail_reason.pop(pid, None)
+        mem = None
+        try:
+            mem = FF14Memory(pid)
+            mem.prepare()
+            self._memory[pid] = mem
+            self._fail_until.pop(pid, None)
+            self._fail_reason.pop(pid, None)
+            self.engine.log("自动校准：已连接游戏进程 PID %d（只读坐标，不写游戏内存）" % pid)
+            return mem
+        except Exception as e:
+            if mem is not None:
+                try:
+                    mem.close()
+                except Exception:
+                    pass
+            self._fail_until[pid] = time.perf_counter() + CALIB_CONNECT_BACKOFF
+            self._fail_reason[pid] = str(e)
+            self._log_fail("自动校准：连接 PID %d 失败：%s（%.0f 秒后重试）" % (
+                pid, e, CALIB_CONNECT_BACKOFF))
+            return None
+
+    def _waypoint(self, pos):
+        """沿主号最近走过的轨迹取一个前方航点，避免远距离直线撞墙。"""
+        if len(self._trail) < 3:
+            return None
+        x, z = pos[0], pos[2]
+        best_i, best_d = 0, 1e9
+        for i, (_t, tx, tz) in enumerate(self._trail):
+            d = math.hypot(tx - x, tz - z)
+            if d < best_d:
+                best_i, best_d = i, d
+        for j in range(best_i, len(self._trail)):
+            _t, tx, tz = self._trail[j]
+            if math.hypot(tx - x, tz - z) >= 4.0:
+                return (tx, tz)
+        _t, tx, tz = self._trail[-1]
+        return (tx, tz)
+
+    # ---------- 输出 ----------
+    def _set_status(self, text):
+        try:
+            if text == getattr(self.engine, "calib_status", None):
+                return
+            self.engine.calib_status = text
+            self.engine.events.put(("calib", text))
+        except Exception:
+            pass
+
+    def _log(self, msg, force=False):
+        now = time.perf_counter()
+        if not force and msg == self._last_msg_text and now - self._last_msg < 3.0:
+            return
+        self._last_msg = now
+        self._last_msg_text = msg
+        self.engine.log(msg)
+
+    def _log_throttle(self, msg):
+        self._log(msg, force=False)
+
+    def _log_fail(self, msg):
+        """失败日志：同一错误 15 秒内不重复刷屏。"""
+        now = time.perf_counter()
+        if msg == self._last_fail_text and now - self._last_fail < 15.0:
+            return
+        self._last_fail = now
+        self._last_fail_text = msg
+        self.engine.log(msg)
+
+
 def guide_text():
     return """【基本用法】
 1. 打开两个 FF14 客户端，程序会自动识别窗口并默认全部勾选。
@@ -2905,6 +3638,14 @@ def guide_text():
 3. 到达目的地后再按一次跟随模式快捷键恢复完整同步；小号会在收到移动/技能输入时自然停止跟随。
 4. 跟随放行单键：空格（跳跃）固定继续同步；另有 5 个自定义槽位（可在“键位设置 → 跟随放行单键”中绑定疾跑等不打断跟随的技能键），支持单键或 Ctrl/Alt/Shift 组合键（例如 Ctrl+Space）。
 5. 自动切回同步：主界面“同步选项”中的“跟随中按技能等按键自动切回同步”默认开启。跟随模式下按非白名单、非移动键的键盘按键（如技能/交互键）会自动退出跟随并恢复完全映射，同时补发当前按住的移动键/修饰键；移动键（默认 W/S/A/D，可在“键位设置 → 移动键”自定义）与纯修饰键不会触发自动切回，仍只由主号用于移动/组合键预备。
+
+【自动校准（v2.1.2）】
+1. 原理：程序以只读方式读取各客户端的内存（OpenProcess + ReadProcessMemory，不写入任何游戏内存），拿到角色坐标、镜头水平朝向与地图 ID；偏差超过阈值时，短暂接管跟随者的方向键与 W 键把它拉回，回到阈值内立刻交还。
+2. 使用条件：同步已开启、两个客户端在同一地图且地图已加载、跟随模式未启动；坐骑/飞行/潜水/读图/过场时不建议依赖它（此时请在“同步选项 → 自动校准”里临时关闭）。
+3. 主从判定：当前位于最前面的 FF14 窗口为主号，其余勾选窗口为跟随者；切换前台窗口时校准状态自动重置，不会反向拉扯旧主号。
+4. 阈值与策略：“偏差阈值”默认 3 码（1.5～10 可调）；“距离策略”选“智能（远距沿轨迹）”时，距离较远会沿主号最近走过的轨迹取航点追赶，选“仅直线纠偏”则始终直线走向主号。
+5. 接管期间：只暂停向该跟随者镜像移动/转向键（W/A/S/D 与方向键，避免与自动走位冲突），技能、跳跃、疾跑、修饰键和鼠标侧键仍照常镜像，鼠标视角/滚轮同步继续；程序单独发送方向键/W 控制走位。主号输入照旧镜像给其他跟随者。跟随者被地形挡住或长时间无法靠近目标时会归还控制并暂停走位 4 秒，并在日志提示，请手动挪一下。
+6. 安全：需要管理员权限；游戏更新后特征码失效会明确提示并自动回退为纯镜像同步；关闭同步（含 F9）会立即释放所有校准按键。
 
 【场地技能宏（v1.8.0）】
 1. 原理：场地目标技能（如庇护所等需要选落点的技能）的落点由各客户端自己的光标世界坐标决定，无法靠输入镜像同步；因此改为“小号预设 /ac 宏 + 主号按槽位键时程序把同一按键转发给小号触发宏”，不读写游戏内存、不新增注入点。
@@ -3893,6 +4634,13 @@ class App:
         self.move_keys = sanitize_move_keys(cfg.get("move_keys", DEFAULT_MOVE_KEYS))
         self.ground_macros = sanitize_ground_macros(cfg.get("ground_macros", []))
         self.auto_resume_default = bool(cfg.get("auto_resume", True))
+        self.calib_enabled_default = bool(cfg.get("calib_enabled", True))
+        self.calib_strategy_default = normalize_calib_strategy(cfg.get("calib_strategy", "hybrid"))
+        self.calib_deviation_default = sanitize_calib_deviation(
+            cfg.get("calib_deviation", CALIB_DEFAULT_DEVIATION))
+        self.auto_start_sync = bool(cfg.get("auto_start_sync", False))
+        self._auto_started = False
+        self._auto_start_job = None
         self.follow_tip_dismissed = bool(cfg.get("follow_tip_dismissed", False))
         self._tip_hidden_session = False
         self._tip_shown = False
@@ -3907,6 +4655,8 @@ class App:
         self.engine.set_move_keys(self.move_keys)
         self.engine.set_ground_macros(self.ground_macros)
         self.engine.set_auto_resume(self.auto_resume_default)
+        self.engine.set_calib(self.calib_enabled_default, self.calib_strategy_default,
+                              self.calib_deviation_default)
 
         self.key_dialog = None
         self._guide_modal = None
@@ -3931,6 +4681,12 @@ class App:
         self.side_var = tk.BooleanVar(value=True)
         self.mouse_var = tk.BooleanVar(value=True)
         self.auto_resume_var = tk.BooleanVar(value=self.auto_resume_default)
+        self.auto_start_var = tk.BooleanVar(value=self.auto_start_sync)
+        self.calib_var = tk.BooleanVar(value=self.calib_enabled_default)
+        self.calib_dev_var = tk.StringVar(value="%.1f" % self.calib_deviation_default)
+        self.calib_strategy_var = tk.StringVar(
+            value=CALIB_STRATEGY_LABELS.get(self.calib_strategy_default, "智能（远距沿轨迹）"))
+        self.calib_status_var = tk.StringVar(value="")
         self.verbose_var = tk.BooleanVar(value=False)
         self.last_sync_var = tk.StringVar(value="最近同步：暂无")
         self.window_count_var = tk.StringVar(value="已选窗口 0/0")
@@ -4443,6 +5199,9 @@ class App:
 
         option_row("同步鼠标侧键", "按键 4 / 5 · 需在游戏内绑定为快捷键", self.side_var)
         option_row("同步鼠标视角与滚轮", "右键拖动转镜头 · 滚轮缩放", self.mouse_var)
+        option_row("启动时自动开始同步（延迟 5 秒）",
+                   "默认关闭；开启后识别到 2 个 FF14 窗口再等约 5 秒自动开启，期间可随时手动开始或停止",
+                   self.auto_start_var)
         tk.Frame(opt_card.body, bg=UI_BORDER, height=1).pack(fill="x", pady=scale_px(6))
         opt_info_wrap = tk.Frame(opt_card.body, bg=UI_CARD)
         opt_info_wrap.pack(fill="x")
@@ -4499,6 +5258,41 @@ class App:
         gm_btn.pack(side="right", anchor="center")
         for w in (gm_row, gm_text, gm_title, gm_sub):
             w.bind("<Button-1>", lambda e: self._open_key_settings("ground"))
+
+        tk.Frame(opt_card.body, bg=UI_BORDER, height=1).pack(fill="x", pady=(scale_px(8), scale_px(6)))
+        cl_hdr = tk.Frame(opt_card.body, bg=UI_CARD)
+        cl_hdr.pack(fill="x")
+        tk.Label(cl_hdr, text="自动校准（坐标纠偏）", bg=UI_CARD, fg=UI_TEXT,
+                 font=(UI_FONT, 10, "bold")).pack(side="left")
+        Toggle(cl_hdr, self.calib_var, bg=UI_CARD).pack(side="right", anchor="center")
+        cl_sub = tk.Label(opt_card.body,
+                          text="只读游戏内存获取坐标；偏差超阈值时短暂接管跟随者走位，回到阈值内自动交还",
+                          bg=UI_CARD, fg=UI_MUTED, font=(UI_FONT, 9), justify="left", anchor="w")
+        cl_sub.pack(anchor="w", pady=(scale_px(2), 0))
+        bind_wraplength(cl_sub, opt_card.body, margin=8)
+        self._compact_labels.append((cl_sub, {"anchor": "w"}))
+        cl_row = tk.Frame(opt_card.body, bg=UI_CARD)
+        cl_row.pack(fill="x", pady=(scale_px(6), 0))
+        tk.Label(cl_row, text="偏差阈值", bg=UI_CARD, fg=UI_MUTED,
+                 font=(UI_FONT, 9)).pack(side="left")
+        cl_dev = tk.Spinbox(cl_row, from_=1.5, to=10.0, increment=0.5, width=4,
+                            textvariable=self.calib_dev_var, font=(UI_FONT, 9),
+                            command=self._apply_calib)
+        cl_dev.pack(side="left", padx=(scale_px(4), scale_px(2)))
+        cl_dev.bind("<FocusOut>", lambda e: self._apply_calib())
+        tk.Label(cl_row, text="码", bg=UI_CARD, fg=UI_MUTED, font=(UI_FONT, 9)).pack(side="left")
+        tk.Label(cl_row, text="距离策略", bg=UI_CARD, fg=UI_MUTED,
+                 font=(UI_FONT, 9)).pack(side="left", padx=(scale_px(12), 0))
+        cl_combo = ttk.Combobox(cl_row, textvariable=self.calib_strategy_var, width=16,
+                                state="readonly", font=(UI_FONT, 9),
+                                values=tuple(CALIB_STRATEGY_LABELS.values()))
+        cl_combo.pack(side="left", padx=(scale_px(4), 0))
+        cl_combo.bind("<<ComboboxSelected>>", lambda e: self._apply_calib())
+        cl_state = tk.Label(opt_card.body, textvariable=self.calib_status_var, bg=UI_CARD,
+                            fg=UI_MUTED, font=(UI_FONT, 9), justify="left", anchor="w")
+        cl_state.pack(anchor="w", pady=(scale_px(4), 0))
+        bind_wraplength(cl_state, opt_card.body, margin=8)
+        self._compact_labels.append((cl_state, {"anchor": "w"}))
 
         # ---------- 运行日志 ----------
         log_card = Card(container)
@@ -4578,6 +5372,8 @@ class App:
         self.side_var.trace_add("write", lambda *a: self._apply_side_sync())
         self.mouse_var.trace_add("write", lambda *a: self._apply_mouse_sync())
         self.auto_resume_var.trace_add("write", lambda *a: self._apply_auto_resume())
+        self.auto_start_var.trace_add("write", lambda *a: self._apply_auto_start())
+        self.calib_var.trace_add("write", lambda *a: self._apply_calib())
         self.verbose_var.trace_add("write", lambda *a: setattr(self.engine, "verbose", bool(self.verbose_var.get())))
 
     def _apply_side_sync(self):
@@ -4588,6 +5384,24 @@ class App:
 
     def _apply_auto_resume(self):
         self.engine.set_auto_resume(bool(self.auto_resume_var.get()))
+        self._save_config()
+
+    def _apply_auto_start(self):
+        self.auto_start_sync = bool(self.auto_start_var.get())
+        self._save_config()
+        if self.auto_start_sync:
+            self._auto_started = False  # 用户主动开启开关，允许本次运行内重新调度
+            self._schedule_auto_start()
+        else:
+            self._cancel_auto_start()
+
+    def _apply_calib(self):
+        """应用自动校准设置：阈值与策略保存到配置，开关即时生效。"""
+        strategy = CALIB_LABEL_TO_STRATEGY.get(self.calib_strategy_var.get(),
+                                               self.calib_strategy_default)
+        dev = sanitize_calib_deviation(self.calib_dev_var.get())
+        self.calib_dev_var.set("%.1f" % dev)
+        self.engine.set_calib(bool(self.calib_var.get()), strategy, dev)
         self._save_config()
 
     # ---------- 状态与文案 ----------
@@ -5025,6 +5839,41 @@ class App:
             self._append_log("提示：当前不是管理员身份；若按键发不出去或鼠标同步注入失败，请关闭后用“启动.cmd”重新打开")
         self._refresh_pill()
         self._refresh_windows()
+        # 启动时自动开始同步：默认关闭；只有用户在“同步选项”中主动开启才生效，并等待窗口稳定后再开始
+        if self.auto_start_sync:
+            self._schedule_auto_start()
+
+    def _cancel_auto_start(self):
+        job = self._auto_start_job
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+            self._auto_start_job = None
+
+    def _schedule_auto_start(self):
+        if not self.auto_start_sync or self._auto_started or self.engine.enabled:
+            return
+        if self._auto_start_job is not None:
+            return
+        targets = [h for h, v in self.win_vars.items() if v.get()]
+        if len(targets) < 2:
+            return
+        self._auto_start_job = self.root.after(AUTO_START_DELAY_MS, self._try_auto_start)
+
+    def _try_auto_start(self):
+        self._auto_start_job = None
+        if not self.auto_start_sync or self._auto_started or self.engine.enabled:
+            return
+        targets = [h for h, v in self.win_vars.items() if v.get()]
+        if len(targets) < 2:
+            return
+        self._auto_started = True
+        self._append_log("自动模式：已等待 %d 秒并确认 %d 个 FF14 窗口，现自动开启同步与坐标校准（可随时手动停止）"
+                         % (AUTO_START_DELAY_MS // 1000, len(targets)))
+        self.engine.set_enabled(True)
+        self._update_toggle_ui()
 
     def _poll_events(self):
         try:
@@ -5037,7 +5886,11 @@ class App:
                     self._toggle_follow()
                 elif kind == "follow_mode":
                     self._update_toggle_ui()
+                elif kind == "calib":
+                    self.calib_status_var.set(ev[1])
                 elif kind == "sync_auto_stopped":
+                    self._auto_started = True
+                    self._cancel_auto_start()
                     self._update_toggle_ui()
                 elif kind in ("hotkey_captured", "hotkey_cancel", "hotkey_conflict"):
                     dlg = self.key_dialog
@@ -5074,6 +5927,9 @@ class App:
 
     # ---------- 同步开关 ----------
     def _toggle(self):
+        # 用户手动开关后，不再执行启动自动开始（避免停止后又自动弹回）
+        self._auto_started = True
+        self._cancel_auto_start()
         new_state = not self.engine.enabled
         self.engine.set_enabled(new_state)
         self._update_toggle_ui()
@@ -5091,6 +5947,11 @@ class App:
             "follow_whitelist": list(self.follow_whitelist),
             "move_keys": list(self.move_keys),
             "auto_resume": bool(self.auto_resume_var.get()),
+            "calib_enabled": bool(self.calib_var.get()),
+            "calib_strategy": CALIB_LABEL_TO_STRATEGY.get(
+                self.calib_strategy_var.get(), self.calib_strategy_default),
+            "calib_deviation": sanitize_calib_deviation(self.calib_dev_var.get()),
+            "auto_start_sync": bool(self.auto_start_var.get()),
             "follow_tip_dismissed": bool(self.follow_tip_dismissed),
             "ground_macros": [dict(s) for s in self.ground_macros],
             "ui_scale": float(_UI_SCALE),
@@ -5122,6 +5983,8 @@ class App:
             for hwnd, label in self.marker_labels.items():
                 label.configure(text="当前前台" if hwnd == fg else "")
             self._update_window_count()
+            if self.auto_start_sync:
+                self._schedule_auto_start()
         except Exception as e:
             self._append_log("刷新窗口列表异常：%s" % e)
 
