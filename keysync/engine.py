@@ -196,15 +196,23 @@ class SyncEngine:
             self.calib_deviation = sanitize_calib_deviation(deviation)
 
     def set_auto_teleport(self, enabled, mods, vk, profiles, main_name="", alt_name="", bidirectional=False):
-        """跨图自动传送配置（界面线程调用）。profiles 为按角色名保存的配置字典。"""
+        """跨图自动传送配置（界面线程调用）。profiles 为按角色名保存的配置字典；关闭/重新开启会立即重置冷却与进行中的传送。"""
+        enabled = bool(enabled)
         with self.lock:
-            self.auto_teleport_enabled = bool(enabled)
+            was_enabled = self.auto_teleport_enabled
+            self.auto_teleport_enabled = enabled
             self.teleport_mods = int(mods) & 7
             self.teleport_vk = int(vk)
             self.teleport_profiles = sanitize_teleport_profiles(profiles)
             self.teleport_main_name = sanitize_character_name(main_name)
             self.teleport_alt_name = sanitize_character_name(alt_name)
             self.teleport_bidirectional = bool(bidirectional)
+            at = self.auto_teleporter
+        if at is not None and (not enabled or not was_enabled):
+            try:
+                at.reset_state("自动传送已关闭" if not enabled else "")
+            except Exception:
+                pass
 
     def begin_teleport_hold(self, hwnd):
         """自动传送开始：暂停向该跟随者转发键盘/侧键/鼠标，并释放已按住的键。"""
@@ -579,7 +587,7 @@ class SyncEngine:
             at = self.auto_teleporter
             if at is not None:
                 try:
-                    at.cancel_current("同步关闭")
+                    at.reset_state("同步关闭")
                 except Exception:
                     pass
             with self.lock:
@@ -2107,6 +2115,7 @@ class AutoTeleporter:
         self._last_fail_log = 0.0
         self._last_fail_text = ""
         self._status_hold_until = 0.0
+        self._reset_epoch = 0   # 关闭/重置计数：长流程返回后若已变化则不再记录旧冷却
 
     # ---------- 生命周期 ----------
     def start(self):
@@ -2151,6 +2160,18 @@ class AutoTeleporter:
         if reason:
             diag_log("自动传送取消：%s" % reason)
 
+    def reset_state(self, reason=""):
+        """立即清空异图识别/失败冷却/状态保持，并取消进行中的传送（关闭或重新开启开关时调用）。"""
+        self._reset_epoch += 1
+        if self._active_hwnd is not None:
+            self.cancel_current(reason or "自动传送已关闭")
+        self._mismatch.clear()
+        self._cooldowns.clear()
+        self._cooldown_until = 0.0
+        self._cooldown_key = None
+        self._status_hold_until = 0.0
+        self._set_status("")
+
     # ---------- 主循环 ----------
     def _loop(self):
         while not self._stop.is_set():
@@ -2180,6 +2201,7 @@ class AutoTeleporter:
             self._cooldown_key = None
             self._set_status("")
             return
+        epoch = self._reset_epoch
         if follow or len(targets) < 2:
             self._mismatch.clear()
             self._set_status("自动传送暂停：跟随模式中" if follow else "")
@@ -2338,6 +2360,8 @@ class AutoTeleporter:
         if entry is None:
             self._set_status(reason)
             return
+        if epoch != self._reset_epoch or not self.engine.auto_teleport_enabled:
+            return
         self._active_hwnd = h
         self._main_hwnd = controller_h
         self._abort.clear()
@@ -2354,6 +2378,10 @@ class AutoTeleporter:
             self._active_hwnd = None
             self._main_hwnd = None
             self._mismatch.pop(h, None)
+        if epoch != self._reset_epoch or not self.engine.auto_teleport_enabled:
+            # 执行期间关闭/重置了自动传送：不再记录失败冷却，避免重新开启后仍被旧冷却拖住
+            self._status_hold_until = 0.0
+            return
         self._status_hold_until = time.perf_counter() + 5.0
         if ok:
             self._cooldowns.pop(h, None)

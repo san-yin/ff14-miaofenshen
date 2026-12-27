@@ -78,8 +78,17 @@ class KeySettingsDialog:
         except Exception:
             pass
 
+    def _show_tab_only(self, key):
+        """只显示指定页签内容框架（不改变窗口尺寸）。"""
+        for k, frame in self.tab_frames.items():
+            if k == key:
+                if frame.winfo_manager() != "pack":
+                    frame.pack(fill="x")
+            elif frame.winfo_manager() == "pack":
+                frame.pack_forget()
+
     def _fit_dialog(self, key=None):
-        """按当前页签真实内容高度自适应并限制在工作区内；隐藏页签不参与测量。"""
+        """按常规页签（基础/放行/移动）中最高内容统一弹窗高度并居中；场地技能宏在统一高度内滚动，切换页签不再改变窗口大小。"""
         try:
             wa = get_work_area()
             if wa:
@@ -118,27 +127,39 @@ class KeySettingsDialog:
                 x, y = _center(min_h)
                 self.top.geometry("%dx%d+%d+%d" % (w, min_h, x, y))
             self.top.update_idletasks()
+            # 依次临时显示常规页签测量内容高度，取最高者作为统一高度（场地技能宏页签在统一高度内滚动）
+            body = self.scroll.body
+            active = self.active_tab
+            max_content_h = 0
+            try:
+                for k in self.tab_frames:
+                    if k == "ground":
+                        continue
+                    self._show_tab_only(k)
+                    self.top.update_idletasks()
+                    try:
+                        max_content_h = max(max_content_h, int(body.winfo_reqheight()))
+                    except Exception:
+                        pass
+            finally:
+                self._show_tab_only(active)
+                self.top.update_idletasks()
+            footer_h = 0
+            if getattr(self, "footer", None) is not None:
+                footer_h = self.footer.winfo_reqheight() + scale_px(8) + scale_px(14) + 1
+            desired = max_content_h + footer_h + scale_px(4)
+            h = min(max(desired, min_h), max_h)
+            x, y = _center(h)
+            geom = "%dx%d+%d+%d" % (w, h, x, y)
+            if getattr(self, "_fit_geometry", None) != geom:
+                self._fit_geometry = geom
+                self.top.geometry(geom)
+            self.top.update_idletasks()
             try:
                 self.scroll.sync_scrollbar()
             except Exception:
                 pass
             self.top.update_idletasks()
-            footer_h = 0
-            if getattr(self, "footer", None) is not None:
-                footer_h = self.footer.winfo_reqheight() + scale_px(8) + scale_px(14) + 1
-            h = min_h
-            for _ in range(2):
-                content_h = self.scroll.body.winfo_reqheight()
-                desired = content_h + footer_h + scale_px(4)
-                h = min(max(desired, min_h), max_h)
-                x, y = _center(h)
-                self.top.geometry("%dx%d+%d+%d" % (w, h, x, y))
-                self.top.update_idletasks()
-                try:
-                    self.scroll.sync_scrollbar()
-                except Exception:
-                    pass
-                self.top.update_idletasks()
         except Exception:
             pass
 
@@ -405,17 +426,15 @@ class KeySettingsDialog:
 
     def _switch_tab(self, key):
         self.active_tab = key
-        for k, frame in self.tab_frames.items():
-            if k == key:
-                frame.pack(fill="x")
-            else:
-                frame.pack_forget()
+        self._show_tab_only(key)
         indicators = getattr(self, "tab_indicators", {})
         for k, btn in self.tab_btns.items():
             style_tab_button(btn, k == key, indicators.get(k), indicator_bg=UI_BG)
         try:
             self.top.update_idletasks()
-            self._fit_dialog(key)
+            if hasattr(self.scroll, "canvas"):
+                self.scroll.canvas.yview_moveto(0.0)
+            self.scroll.sync_scrollbar()
         except Exception:
             pass
 
