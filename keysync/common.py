@@ -38,7 +38,7 @@ def release_cursor_clip():
 
 # -------------------- 程序信息 --------------------
 APP_NAME = "狒狒猫分身"
-APP_VERSION = "v2.7.0"
+APP_VERSION = "v2.8.0"
 APP_AUTHORS = "三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐"
 APP_LICENSE = "MIT License"
 

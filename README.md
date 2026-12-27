@@ -7,7 +7,7 @@
 <p align="center">FF14 双开键鼠同步工具 · 前台零注入 · 原生鼠标同步 · 自动校准纠偏 · 跨图自动传送 · 跟随模式 · 定点留守 · 场地技能宏同步</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v2.7.0-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-v2.8.0-blue" alt="version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey" alt="platform">
 </p>
@@ -45,8 +45,8 @@
 ## 下载与运行
 
 1. 打开本仓库的 **Releases** 页面，下载最新版本压缩包：
-   - `狒狒猫分身-v2.7.0-win64.zip`（推荐，普通玩家使用；GitHub Releases 会自动剥除附件名中的中文，页面实际显示为 `-v2.7.0-win64.zip`，以页面为准）
-   - `狒狒猫分身-v2.7.0-source.zip`（源码/开发者，包含源码、图标资源、README、维护说明与 docs/；页面实际显示为 `-v2.7.0-source.zip`）
+   - `狒狒猫分身-v2.8.0-win64.zip`（推荐，普通玩家使用；GitHub Releases 会自动剥除附件名中的中文，页面实际显示为 `-v2.8.0-win64.zip`，以页面为准）
+   - `狒狒猫分身-v2.8.0-source.zip`（源码/开发者，包含源码、图标资源、README、维护说明与 docs/；页面实际显示为 `-v2.8.0-source.zip`）
 2. 解压到任意目录，双击 `狒狒猫分身.exe`（或 `启动.cmd`）。
 3. 程序会自动请求管理员权限，请点击“是”。
 4. 启动顺序建议：**先以管理员身份启动本程序，再登录游戏客户端**；多开场景先在游戏启动器勾选多开支持再启动游戏实例。
@@ -164,7 +164,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin --nou
   --name "狒狒猫分身" --distpath dist --workpath build --specpath . ffxiv_keysync.py
 ```
 
-### AI 维护接口（开发中·只读）
+### AI 维护接口（v2.8.0 新增·只读）
 
 带 `--api` 启动后，程序只在 `127.0.0.1` 的随机端口提供**只读** HTTP 接口（状态/事件流），默认关闭，不改变同步行为；令牌与端口写入程序目录的 `keysync_api.json`（密钥文件，勿提交或分享）。接口、鉴权与安全边界见 [docs/AI维护接口.md](docs/AI维护接口.md)。
 
@@ -191,7 +191,7 @@ icon-final/            图标资源（ff14_keysync.ico 与多尺寸 PNG，含主
 维护说明.txt            维护入口：功能概述、软件原理、打包发布、测试验收、FAQ、文档约定
 docs/UI设计规范.md       UI 设计系统：token、共用组件、版面高度、状态与文案规范
 docs/AI维护接口.md      本机只读 AI 维护接口（--api）：启动、鉴权、接口、安全边界
-docs/版本历史.md         完整版本历史（v1.0.0 → v2.7.0，最新在上）
+docs/版本历史.md         完整版本历史（v1.0.0 → v2.8.0，最新在上）
 AGENTS.md               AI 维护导航：按任务查表、硬约束、验证命令、文档与 Wiki 入口（AI 先读这里）
 LICENSE                MIT License
 ```
