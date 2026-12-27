@@ -1,15 +1,17 @@
 # 本地配置与运行日志（包含个人快捷键配置，不提交）
 keysync_config.json
+keysync_config.json.tmp
 keysync.log
 keysync_diag.log
 *.log
+*.log.1
 
 # Python / PyInstaller 构建产物
 __pycache__/
 *.pyc
+.pytest_cache/
 build/
 dist/
-*.spec
 
 # 可执行文件通过 GitHub Releases 分发，不提交进源码仓库
 *.exe

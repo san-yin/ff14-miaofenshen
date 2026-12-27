@@ -1,0 +1,472 @@
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: MIT
+"""后台 DirectInput GetDeviceData hook、IAT 补丁与 x64 机器码拼装（仅后台游戏进程）。"""
+
+import collections
+import ctypes
+import os
+import struct
+import time
+import uuid
+import ctypes.wintypes as wintypes
+
+from .common import D_CALLS, D_CAPTURE, D_DATA, D_ENABLED, D_EXTRA, D_FEED, D_LASTRES, D_OFS, D_ORIG, D_RING, D_RING_N, D_TIME, D_VALID, HOOK_CODE_OFFSET, kernel32, psapi
+
+
+# -------------------- PE 导入表 / 进程模块辅助（用于 IAT hook） --------------------
+def _pe_cstr(data, off):
+    end = data.find(b"\x00", off)
+    return data[off:end].decode("ascii", "replace") if end > off else ""
+
+
+def parse_exe_iat(path):
+    """解析 exe 的导入表，返回 {(dll_lower, func_name): IAT RVA}（结果按路径缓存）。"""
+    cached = _IAT_CACHE.get(path)
+    if cached is not None:
+        return cached
+    data = open(path, "rb").read()
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    imp_rva = struct.unpack_from("<I", data, opt + 112 + 8)[0]
+    secs = []
+    so = opt + optsz
+    for i in range(nsec):
+        vs, va, rawsz, rawptr = struct.unpack_from("<IIII", data, so + i * 40 + 8)
+        secs.append((va, vs, rawptr, rawsz))
+
+    def rva2off(rva):
+        for va, vs, rawptr, rawsz in secs:
+            if va <= rva < va + max(vs, rawsz):
+                return rawptr + (rva - va)
+        return None
+
+    out = {}
+    off = rva2off(imp_rva)
+    while off is not None:
+        ilt, ts, fc, name_rva, iat = struct.unpack_from("<IIIII", data, off)
+        if not (ilt or name_rva or iat):
+            break
+        noff = rva2off(name_rva)
+        dll = _pe_cstr(data, noff).lower() if noff else "?"
+        t = rva2off(ilt) if ilt else rva2off(iat)
+        idx = 0
+        if t:
+            while True:
+                val = struct.unpack_from("<Q", data, t)[0]
+                if val == 0:
+                    break
+                if val & (1 << 63):
+                    fname = "ord#%d" % (val & 0xFFFF)
+                else:
+                    fo = rva2off(val & 0x7FFFFFFF)
+                    fname = _pe_cstr(data, fo + 2) if fo else "?"
+                out[(dll, fname)] = iat + idx * 8
+                idx += 1
+                t += 8
+        off += 20
+    _IAT_CACHE[path] = out
+    return out
+
+
+_IAT_CACHE = {}
+
+
+def get_process_exe(h, pid=None):
+    """取进程主模块路径和基址（psapi）。"""
+    mods = (ctypes.c_void_p * 8)()
+    need = wintypes.DWORD()
+    if not psapi.EnumProcessModules(h, mods, ctypes.sizeof(mods), ctypes.byref(need)):
+        raise RuntimeError("EnumProcessModules 失败（错误码 %d）" % ctypes.get_last_error())
+    if need.value < ctypes.sizeof(ctypes.c_void_p):
+        raise RuntimeError("无法获取主模块")
+    buf = ctypes.create_unicode_buffer(520)
+    if not psapi.GetModuleFileNameExW(h, mods[0], buf, 520):
+        raise RuntimeError("GetModuleFileNameExW 失败（错误码 %d）" % ctypes.get_last_error())
+    return buf.value, mods[0] or 0
+
+
+def find_process_module(h, module_name):
+    """在目标进程中按文件名查找已加载模块，返回 (路径, 基址) 或 None。"""
+    want = module_name.lower()
+    mods = (ctypes.c_void_p * 1024)()
+    need = wintypes.DWORD()
+    if not psapi.EnumProcessModules(h, mods, ctypes.sizeof(mods), ctypes.byref(need)):
+        return None
+    count = need.value // ctypes.sizeof(ctypes.c_void_p)
+    buf = ctypes.create_unicode_buffer(520)
+    for i in range(min(count, 1024)):
+        try:
+            if psapi.GetModuleFileNameExW(h, mods[i], buf, 520):
+                if os.path.basename(buf.value).lower() == want:
+                    return buf.value, mods[i] or 0
+        except Exception:
+            continue
+    return None
+
+
+# -------------------- DirectInput 注入（鼠标视角/滚轮原生同步） ----------------
+class _Asm:
+    """极简 x64 机器码拼装器（仅支持短跳转）。"""
+
+    def __init__(self):
+        self.b = bytearray()
+        self.labels = {}
+        self.fix = []
+
+    def emit(self, *chunks):
+        for c in chunks:
+            if isinstance(c, int):
+                self.b.append(c)
+            else:
+                self.b.extend(c)
+
+    def label(self, name):
+        self.labels[name] = len(self.b)
+
+    def jcc(self, op, target):
+        self.b.append(op)
+        self.fix.append((len(self.b), target))
+        self.b.append(0)
+
+    def jmp(self, target):
+        self.jcc(0xEB, target)
+
+    def finalize(self):
+        for pos, target in self.fix:
+            rel = self.labels[target] - (pos + 1)
+            if not -128 <= rel <= 127:
+                raise ValueError("short jump out of range")
+            self.b[pos] = rel & 0xFF
+        return bytes(self.b)
+
+
+def build_dinput_hook(data_addr):
+    """生成 hook IDirectInputDevice8W/A::GetDeviceData(slot10) 的 x64 代码：
+    1) 当 ENABLED=1（后台喂事件模式）时不调用原函数，直接返回 S_OK：
+       有待发事件(VALID=1)则写入完整 24 字节事件并令 *pdwInOut=1，否则 *pdwInOut=0；
+       配合 Acquire 空实现（见 InjectedClient），后台进程不会真正独占鼠标；
+    2) 当 ENABLED=0 时原样调用原函数，保留 DirectInput 内部状态。
+    """
+    a = _Asm()
+    a.emit(b"\x8B\x44\x24\x28")              # mov eax,[rsp+0x28] 第5参数 flags
+    a.emit(0x53)                              # push rbx
+    a.emit(b"\x41\x54")                       # push r12
+    a.emit(0x57)                              # push rdi
+    a.emit(b"\x48\xBB", struct.pack("<Q", data_addr))  # mov rbx,data
+    # 3 个 push 后 rsp 已 16 字节对齐；再留 0x30：0x20 阴影区+第5参数(在 rsp+0x20)，
+    # 0x28~0x40 放被保存的 r12/rdi/rbx，避免覆盖保存的 rdi（曾导致前台游戏崩溃）
+    a.emit(b"\x48\x83\xEC", 0x30)             # sub rsp,0x30
+    a.emit(b"\x89\x44\x24\x20")               # mov [rsp+0x20],eax
+    a.emit(b"\xF0\x48\xFF\x43", D_CALLS)      # lock inc qword [rbx+CALLS]
+    a.emit(b"\x4D\x89\xC4")                   # mov r12,r8 (rgdod)
+    a.emit(b"\x4C\x89\xCF")                   # mov rdi,r9 (pdwInOut)
+    a.emit(b"\x8B\x43", D_ENABLED)            # mov eax,[rbx+ENABLED]
+    a.emit(0x85, 0xC0)                        # test eax,eax
+    a.jcc(0x74, "call_orig")                  # jz call_orig
+    # ---- 喂事件模式：不调用原函数，避免依赖真实设备状态 ----
+    a.emit(b"\x31\xC0")                       # xor eax,eax
+    a.emit(b"\x89\x07")                       # mov [rdi],eax  (*pdwInOut=0)
+    a.emit(b"\x8B\x43", D_VALID)              # mov eax,[rbx+VALID]
+    a.emit(0x85, 0xC0)                        # test eax,eax
+    a.jcc(0x74, "return_ok")                  # jz return_ok
+    a.emit(b"\x31\xC0")                       # xor eax,eax
+    a.emit(b"\x49\x89\x04\x24")               # mov [r12],rax
+    a.emit(b"\x49\x89\x44\x24\x08")           # mov [r12+8],rax
+    a.emit(b"\x49\x89\x44\x24\x10")           # mov [r12+16],rax
+    a.emit(b"\x8B\x43", D_OFS)
+    a.emit(b"\x41\x89\x04\x24")               # mov [r12],eax
+    a.emit(b"\x8B\x43", D_DATA)
+    a.emit(b"\x41\x89\x44\x24\x04")           # mov [r12+4],eax
+    a.emit(b"\x8B\x43", D_TIME)
+    a.emit(b"\x41\x89\x44\x24\x08")           # mov [r12+8],eax
+    a.emit(b"\x48\x8B\x43", D_EXTRA)
+    a.emit(b"\x49\x89\x44\x24\x10")           # mov [r12+16],rax
+    a.emit(b"\xC7\x43", D_VALID, b"\x00\x00\x00\x00")
+    a.emit(b"\xC7\x07\x01\x00\x00\x00")       # mov dword [rdi],1
+    a.emit(b"\xF0\x48\xFF\x43", D_FEED)       # lock inc qword [rbx+FEED]
+    a.label("return_ok")
+    a.emit(b"\x31\xC0")                       # xor eax,eax -> S_OK
+    a.jmp("exit")
+    a.label("call_orig")
+    a.emit(b"\x48\x8B\x03")                   # mov rax,[rbx+ORIG]
+    a.emit(b"\xFF\xD0")                       # call rax
+    a.emit(b"\x89\x43", D_LASTRES)            # mov [rbx+LASTRES],eax
+    a.emit(b"\x8B\x43", D_LASTRES)            # mov eax,[rbx+LASTRES]
+    a.label("exit")
+    a.emit(b"\x48\x83\xC4", 0x30)
+    a.emit(0x5F)                              # pop rdi
+    a.emit(b"\x41\x5C")                       # pop r12
+    a.emit(0x5B)                              # pop rbx
+    a.emit(b"\xC3")                              # ret
+    return a.finalize()
+
+
+_DINPUT_VT = None
+
+
+def discover_dinput_vtables():
+    """在本进程内创建 DirectInput 鼠标设备，动态取得 IDirectInputDevice8W/A
+    的 vtable 地址和 GetDeviceData(slot10) 函数指针（同系统会话内 dinput8 基址共享）。"""
+    global _DINPUT_VT
+    if _DINPUT_VT:
+        return _DINPUT_VT
+    dinput8 = ctypes.WinDLL("dinput8")
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+    def mkg(sp):
+        return GUID.from_buffer_copy(uuid.UUID(sp).bytes_le)
+
+    IID_W = mkg("BF798031-483A-4DA2-AA99-5D64ED369700")
+    IID_A = mkg("BF798030-483A-4DA2-AA99-5D64ED369700")
+    GIF_MOUSE = mkg("6F1D2B60-D5A0-11CF-BFC7-444553540000")
+    dinput8.DirectInput8Create.argtypes = [wintypes.HINSTANCE, wintypes.DWORD, ctypes.POINTER(GUID),
+                                           ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    dinput8.DirectInput8Create.restype = ctypes.c_long
+
+    def vptr(p):
+        return ctypes.cast(p, ctypes.POINTER(ctypes.c_void_p))[0]
+
+    def slot(p, i):
+        return ctypes.cast(vptr(p), ctypes.POINTER(ctypes.c_void_p))[i]
+
+    Release_t = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)
+    CreateDevice_t = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(GUID),
+                                        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)
+    out = {}
+    hinst = kernel32.GetModuleHandleW(None)
+    for label, iid in (("w", IID_W), ("a", IID_A)):
+        pDI = ctypes.c_void_p()
+        hr = dinput8.DirectInput8Create(hinst, 0x0800, ctypes.byref(iid), ctypes.byref(pDI), None)
+        if hr != 0 or not pDI.value:
+            raise RuntimeError("DirectInput8Create 失败 0x%08X" % (hr & 0xFFFFFFFF))
+        pDI_obj = pDI.value
+        pDev = ctypes.c_void_p()
+        hr = CreateDevice_t(slot(pDI_obj, 3))(pDI_obj, ctypes.byref(GIF_MOUSE), ctypes.byref(pDev), None)
+        if hr != 0 or not pDev.value:
+            Release_t(slot(pDI_obj, 2))(pDI_obj)
+            raise RuntimeError("CreateDevice 失败 0x%08X" % (hr & 0xFFFFFFFF))
+        out[label + "_vtable"] = vptr(pDev.value)
+        out[label + "_slot7"] = slot(pDev.value, 7)   # Acquire
+        out["slot10"] = slot(pDev.value, 10)
+        Release_t(slot(pDev.value, 2))(pDev.value)
+        Release_t(slot(pDI_obj, 2))(pDI_obj)
+    _DINPUT_VT = out
+    return out
+
+
+class InjectedClient:
+    """单个 FF14 进程内的 DirectInput GetDeviceData hook 管理对象。"""
+
+    def __init__(self, hwnd, pid, vt):
+        self.hwnd = hwnd
+        self.pid = pid
+        self.vt = vt
+        self.h = None
+        self.base = None
+        self.data_addr = None
+        self.code_addr = None
+        self.patched = []
+        self.iat_patched = []
+        self.iat_summary = []
+        self.role = None
+        self.queue = collections.deque()
+        self.inflight = None
+        self.rbutton_sent = False
+        self.pending_dx = 0
+        self.pending_dy = 0
+        try:
+            h = kernel32.OpenProcess(0x1F0FFF, False, pid)
+            if not h:
+                raise RuntimeError("OpenProcess 失败（错误码 %d）" % ctypes.get_last_error())
+            self.h = h
+            for name in ("w_vtable", "a_vtable"):
+                cur = self._read_qword(vt[name] + 80)
+                if cur != vt["slot10"]:
+                    raise RuntimeError("DirectInput vtable 校验不一致")
+                label = name[0]
+                cur7 = self._read_qword(vt[name] + 56)
+                if cur7 != vt[label + "_slot7"]:
+                    raise RuntimeError("DirectInput Acquire vtable 校验不一致")
+            base = kernel32.VirtualAllocEx(h, None, 0x3000, 0x3000, 0x40)
+            if not base:
+                raise RuntimeError("VirtualAllocEx 失败（错误码 %d）" % ctypes.get_last_error())
+            self.base = base
+            self.data_addr = base
+            self.code_addr = base + HOOK_CODE_OFFSET
+            self.write_header(enabled=0, valid=0, ofs=0, data=0, capture=0)
+            self._wpm(self.code_addr, build_dinput_hook(self.data_addr))
+            # Acquire 空实现：返回 S_OK 但不真正 Acquire DirectInput 设备。
+            # 后台游戏被伪造为前台后若真正 Acquire 鼠标，独占 DirectInput 会冻结系统光标
+            # （光标钉死、Raw Input 仍在动、ClipCursor 却显示整屏）；配合 GetDeviceData
+            # hook 在 ENABLED=1 时不调用原函数，游戏仍能正常收到我们喂的镜头/滚轮事件。
+            stub_acquire = self.base + 0x1830
+            self._wpm(stub_acquire, b"\x31\xC0\xC3")  # xor eax,eax; ret
+            for name in ("w_vtable", "a_vtable"):
+                for slot_off, new_ptr in ((80, self.code_addr), (56, stub_acquire)):
+                    sa = vt[name] + slot_off
+                    orig = self._read_qword(sa)
+                    op = wintypes.DWORD()
+                    if not kernel32.VirtualProtectEx(h, sa, 8, 0x04, ctypes.byref(op)):
+                        raise RuntimeError("VirtualProtectEx 失败（错误码 %d）" % ctypes.get_last_error())
+                    self._wpm(sa, struct.pack("<Q", new_ptr))
+                    rst = wintypes.DWORD()
+                    kernel32.VirtualProtectEx(h, sa, 8, op.value, ctypes.byref(rst))
+                    self.patched.append((sa, orig, op.value))
+            # 让后台游戏以为自己在前台（否则它不处理右键拖动转镜头），
+            # 同时屏蔽它去裁剪/移动真实光标，避免影响前台窗口操作。
+            self._install_iat_hooks(hwnd, h)
+        except Exception:
+            self.restore()
+            raise
+
+    def _install_iat_hooks(self, hwnd, h):
+        stub_fg = self.base + 0x1800
+        stub_true = self.base + 0x1810
+        stub_zero = self.base + 0x1820
+        self._wpm(stub_fg, b"\x48\xB8" + struct.pack("<Q", hwnd) + b"\xC3")
+        self._wpm(stub_true, b"\xB8\x01\x00\x00\x00\xC3")
+        self._wpm(stub_zero, b"\x31\xC0\xC3")
+        funcs = {
+            "GetForegroundWindow": stub_fg,
+            "GetActiveWindow": stub_fg,
+            "ClipCursor": stub_true,
+            "SetCursorPos": stub_true,
+            "ReleaseCapture": stub_true,
+            "SetCapture": stub_zero,
+        }
+        # 需要补丁的模块：主程序 exe + dinput8.dll。
+        # dinput8.dll 自身也会导入 ClipCursor/SetCursorPos/SetCapture 等光标/捕获 API，
+        # 后台游戏的 DirectInput 鼠标在 Acquire/独占抓取时会直接调用它们（绕过 exe 的 IAT），
+        # 曾导致真实鼠标被裁剪/钉死在前台窗口或抖动。这里只补后台进程内这两处 IAT，前台依然零注入。
+        modules = []
+        try:
+            exe_path, exe_base = get_process_exe(h, self.pid)
+            modules.append((exe_path, exe_base))
+        except Exception:
+            pass
+        try:
+            di = find_process_module(h, "dinput8.dll")
+            if di:
+                modules.append(di)
+        except Exception:
+            pass
+        self.iat_summary = []
+        for path, mbase in modules:
+            try:
+                iat_map = parse_exe_iat(path)
+            except Exception:
+                continue
+            count = 0
+            for fn, stub in funcs.items():
+                rva = iat_map.get(("user32.dll", fn))
+                if rva is None:
+                    continue
+                addr = mbase + rva
+                orig = self._read_qword(addr)
+                op = wintypes.DWORD()
+                if not kernel32.VirtualProtectEx(h, addr, 8, 0x04, ctypes.byref(op)):
+                    continue
+                self._wpm(addr, struct.pack("<Q", stub))
+                rst = wintypes.DWORD()
+                kernel32.VirtualProtectEx(h, addr, 8, op.value, ctypes.byref(rst))
+                self.iat_patched.append((addr, orig, op.value))
+                count += 1
+            self.iat_summary.append((os.path.basename(path).lower(), count))
+
+    def _read_qword(self, addr):
+        buf = ctypes.create_string_buffer(8)
+        n = ctypes.c_size_t()
+        if not kernel32.ReadProcessMemory(self.h, addr, buf, 8, ctypes.byref(n)):
+            raise RuntimeError("ReadProcessMemory 失败（错误码 %d）" % ctypes.get_last_error())
+        return struct.unpack("<Q", buf.raw)[0]
+
+    def _wpm(self, addr, data):
+        n = ctypes.c_size_t()
+        if not kernel32.WriteProcessMemory(self.h, addr, bytes(data), len(data), ctypes.byref(n)):
+            raise RuntimeError("WriteProcessMemory 失败（错误码 %d）" % ctypes.get_last_error())
+
+    def _rpm(self, addr, size):
+        if not self.h:
+            return None
+        buf = (ctypes.c_ubyte * size)()
+        n = ctypes.c_size_t()
+        if not kernel32.ReadProcessMemory(self.h, addr, buf, size, ctypes.byref(n)):
+            return None
+        return bytes(buf)
+
+    def write_header(self, enabled, valid, ofs, data, capture):
+        b = bytearray(0x48)
+        struct.pack_into("<Q", b, D_ORIG, self.vt["slot10"])
+        struct.pack_into("<I", b, D_ENABLED, 1 if enabled else 0)
+        struct.pack_into("<I", b, D_VALID, 1 if valid else 0)
+        struct.pack_into("<I", b, D_OFS, ofs & 0xFFFFFFFF)
+        struct.pack_into("<I", b, D_DATA, data & 0xFFFFFFFF)
+        struct.pack_into("<I", b, D_TIME, kernel32.GetTickCount() & 0xFFFFFFFF)
+        struct.pack_into("<Q", b, D_EXTRA, 0xFFFFFFFFFFFFFFFF)
+        struct.pack_into("<I", b, D_CAPTURE, 1 if capture else 0)
+        self._wpm(self.data_addr, bytes(b))
+
+    def set_role(self, role):
+        self.queue.clear()
+        self.inflight = None
+        self.rbutton_sent = False
+        self.pending_dx = 0
+        self.pending_dy = 0
+        self.role = role
+        self.write_header(enabled=1, valid=0, ofs=0, data=0, capture=0)
+
+    def read_valid(self):
+        raw = self._rpm(self.data_addr + D_VALID, 4)
+        if raw is None:
+            return None
+        return struct.unpack("<I", raw)[0]
+
+    def read_header(self):
+        return self._rpm(self.data_addr, 0x48)
+
+    def read_ring(self):
+        return self._rpm(self.data_addr + D_RING, D_RING_N * 8)
+
+    def restore(self):
+        h = self.h
+        if not h:
+            return
+        n = ctypes.c_size_t()
+        for addr, orig, op in self.iat_patched:
+            cur = wintypes.DWORD()
+            try:
+                if kernel32.VirtualProtectEx(h, addr, 8, 0x04, ctypes.byref(cur)):
+                    kernel32.WriteProcessMemory(h, addr, struct.pack("<Q", orig), 8, ctypes.byref(n))
+                    rst = wintypes.DWORD()
+                    kernel32.VirtualProtectEx(h, addr, 8, op, ctypes.byref(rst))
+            except Exception:
+                pass
+        for sa, orig, op in self.patched:
+            cur = wintypes.DWORD()
+            try:
+                if kernel32.VirtualProtectEx(h, sa, 8, 0x04, ctypes.byref(cur)):
+                    kernel32.WriteProcessMemory(h, sa, struct.pack("<Q", orig), 8, ctypes.byref(n))
+                    rst = wintypes.DWORD()
+                    kernel32.VirtualProtectEx(h, sa, 8, op, ctypes.byref(rst))
+            except Exception:
+                pass
+        if self.patched or self.iat_patched:
+            time.sleep(0.12)  # 等可能正在执行的 hook 返回
+        if self.base:
+            try:
+                kernel32.VirtualFreeEx(h, self.base, 0, 0x8000)
+            except Exception:
+                pass
+        try:
+            kernel32.CloseHandle(h)
+        except Exception:
+            pass
+        self.h = None
+        self.patched = []
+        self.iat_patched = []
+        self.base = None

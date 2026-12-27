@@ -7,10 +7,13 @@
 <p align="center">FF14 双开键鼠同步工具 · 前台零注入 · 原生鼠标同步 · 自动校准纠偏 · 跨图自动传送 · 跟随模式 · 定点留守 · 场地技能宏同步</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v2.6.1-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-v2.7.0-blue" alt="version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey" alt="platform">
 </p>
+
+> [!WARNING]
+> **使用风险提示（请先阅读）**：本工具会读取《最终幻想14》客户端进程内存，并对**后台**游戏进程进行注入（DirectInput hook 与 IAT 补丁）。此类第三方工具可能违反游戏用户协议，存在**账号被处罚或封禁**的风险，也可能被安全软件误报。是否使用请自行评估并承担相应后果；本工具与 Square Enix 官方无关，作者不承担由此产生的任何责任。
 
 ---
 
@@ -42,8 +45,8 @@
 ## 下载与运行
 
 1. 打开本仓库的 **Releases** 页面，下载最新版本压缩包：
-   - `狒狒猫分身-v2.6.1-win64.zip`（推荐，普通玩家使用；GitHub Releases 会自动剥除附件名中的中文，页面实际显示为 `-v2.6.1-win64.zip`，以页面为准）
-   - `狒狒猫分身-v2.6.1-source.zip`（源码/开发者，包含源码、图标资源、README、维护说明与 docs/；页面实际显示为 `-v2.6.1-source.zip`）
+   - `狒狒猫分身-v2.7.0-win64.zip`（推荐，普通玩家使用；GitHub Releases 会自动剥除附件名中的中文，页面实际显示为 `-v2.7.0-win64.zip`，以页面为准）
+   - `狒狒猫分身-v2.7.0-source.zip`（源码/开发者，包含源码、图标资源、README、维护说明与 docs/；页面实际显示为 `-v2.7.0-source.zip`）
 2. 解压到任意目录，双击 `狒狒猫分身.exe`（或 `启动.cmd`）。
 3. 程序会自动请求管理员权限，请点击“是”。
 4. 启动顺序建议：**先以管理员身份启动本程序，再登录游戏客户端**；多开场景先在游戏启动器勾选多开支持再启动游戏实例。
@@ -135,10 +138,23 @@
 python ffxiv_keysync.py
 ```
 
-重新打包单文件 exe（需安装 PyInstaller）：
+运行自动化测试（需安装 pytest）：
 
 ```powershell
-python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
+python -m pip install pytest
+python -m pytest
+```
+
+重新打包单文件 exe（需安装 PyInstaller；`狒狒猫分身.spec` 已纳入版本管理，默认关闭 UPX 以降低杀软误报）：
+
+```powershell
+python -m PyInstaller --noconfirm --clean 狒狒猫分身.spec
+```
+
+或直接使用命令行参数（等价，注意保留 `--noupx`）：
+
+```powershell
+python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin --noupx `
   --icon "icon-final\ff14_keysync.ico" `
   --add-data "icon-final\ff14_keysync.ico;icon-final" `
   --add-data "icon-final\ff14_keysync_48.png;icon-final" `
@@ -152,13 +168,18 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
 ## 项目结构
 
 ```
-ffxiv_keysync.py       主程序源码（界面 + 同步引擎 + 配置/日志）
+ffxiv_keysync.py       启动入口与兼容层（鼠标卡死检测.py 仍按此导入）
+keysync/               核心包：common（平台基础）/ config（配置与传送解析）/ inject（注入）
+                       / memory（只读内存）/ engine（同步引擎、自动校准、自动传送）/ ui（界面）
+tests/                 pytest 自动化用例（配置迁移、传送解析、看门狗判定、sanitize、日志轮转等）
+pytest.ini             pytest 配置
 icon-final/            图标资源（ff14_keysync.ico 与多尺寸 PNG，含主界面 LOGO）
+狒狒猫分身.spec         PyInstaller 打包配置（upx=False）
 鼠标卡死检测.py         独立鼠标锁定/光标钉死检测脚本
 启动.cmd               以管理员身份启动的辅助脚本
 维护说明.txt            维护入口：功能概述、软件原理、打包发布、测试验收、FAQ、文档约定
 docs/UI设计规范.md       UI 设计系统：token、共用组件、版面高度、状态与文案规范
-docs/版本历史.md         完整版本历史（v1.0.0 → v2.6.1，最新在上）
+docs/版本历史.md         完整版本历史（v1.0.0 → v2.7.0，最新在上）
 AGENTS.md               AI 协作规则与文档索引（Wiki、纯 UI 边界、自检要求）
 LICENSE                MIT License
 ```
