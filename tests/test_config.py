@@ -259,3 +259,15 @@ def test_load_config_legacy_wrapper_returns_dict_only(monkeypatch, tmp_path):
     cfg = config.load_config()
     assert isinstance(cfg, dict)
     assert "hotkey_vk" in cfg
+
+
+def test_load_config_accepts_utf8_bom(monkeypatch, tmp_path):
+    """被记事本/PowerShell 存成带 BOM 的 UTF-8 配置应正常读取，而不是报错回退默认值。"""
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text(
+        "\ufeff" + json.dumps({"ui_scale": 0.8, "follow_hotkey_mods": 1, "follow_hotkey_vk": 0x47}),
+        encoding="utf-8")
+    cfg, issues = config.load_config_with_issues()
+    assert issues == []
+    assert cfg["ui_scale"] == 0.8
+    assert (cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]) == (1, 0x47)

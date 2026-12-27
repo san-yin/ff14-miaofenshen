@@ -223,7 +223,7 @@ build/ dist/        仅为打包中间产物，可删除（玩家发布目录可
   3) 如界面规范有变化，同步更新 docs/UI设计规范.md；
   4) 重新打包 exe，并在 README.md / 维护说明.txt 的基本信息处更新当前版本。
 当前定为 v2.7.0：工程化重构——源码拆分为 keysync/ 包（common/config/inject/memory/engine/ui），
-新增 tests/ pytest 用例（52 项），配置保存改为临时文件 + os.replace 原子写入并提示失败、读取改为容错并逐项告警，新增 1.5MB 日志轮转，
+新增 tests/ pytest 用例（53 项），配置保存改为临时文件 + os.replace 原子写入并提示失败、读取改为容错（含 UTF-8 BOM 兼容）并逐项告警，新增 1.5MB 日志轮转，
 README 首屏增加使用风险提示，spec 纳入版本管理并关闭 UPX（签名因无证书未做）；业务功能与配置字段不变。
 
 版本历史
@@ -509,7 +509,7 @@ README 首屏增加使用风险提示，spec 纳入版本管理并关闭 UPX（�
    - 说明实测范围与证据（截图或实例化尺寸）、哪些未实测；确认业务逻辑/读取/热键/配置字段/保存行为未改；
      运行与日志取证的临时文件不提交，git diff 只含目标代码与文档；文档同步 docs/版本历史.md 与 docs/UI设计规范.md（如涉及）。
 7. v2.7.0 工程化改动验收
-   - 自动化测试：python -m pytest 全部通过（tests/ 共 52 项：配置默认值/sanitize/旧配置迁移、配置容错读取与告警、
+   - 自动化测试：python -m pytest 全部通过（tests/ 共 53 项：配置默认值/sanitize/旧配置迁移、配置容错读取（含 UTF-8 BOM）与告警、
      住宅与 Telepo 传送解析、看门狗光标判定、按键归一化、日志轮转、原子保存成功/失败回退、缩放状态；
      test_compat.py 锁定 ffxiv_keysync.py 对 鼠标卡死检测.py 的 24 个属性与关键公开 helper 的再导出）；
      python -m pyflakes keysync tests 无告警；兼容层导入回归鼠标卡死检测.py 所需的 24 个属性。

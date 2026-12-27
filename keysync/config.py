@@ -752,7 +752,7 @@ def load_config_with_issues():
     issues = []
     path = os.path.join(app_dir(), "keysync_config.json")
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             d = json.load(f)
     except FileNotFoundError:
         return cfg, issues  # 首次运行尚无配置文件：静默使用默认值
