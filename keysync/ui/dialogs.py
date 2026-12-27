@@ -3,13 +3,41 @@
 """模态弹窗：键位设置 KeySettingsDialog 与自动传送设置 TeleportSettingsDialog。"""
 
 from tkinter import messagebox, ttk
+import queue
+import threading
 import tkinter as tk
 
 from ..common import DEFAULT_MOVE_KEYS, FOLLOW_MACRO_COPY_HINT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, VK_BACK, VK_DELETE, VK_G, VK_SPACE, format_binding, format_hotkey, format_wl_entry, get_work_area, normalize_wl_entry, scale_px, vk_display_name
 from ..config import AETHERITE_CATALOG, HOUSING_SLOTS, HOUSING_WARDS, HOUSING_WARD_TO_MAP, build_ground_macro_template, build_housing_from_teleport_list, default_config, default_ground_slot, normalize_ground_placeholder, normalize_move_key, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profile, sanitize_teleport_profiles, sanitize_whitelist
-from ..memory import detect_ffxiv_character_names, read_character_teleport_data
+from ..memory import detect_ffxiv_character_names, get_last_detected_character_names, read_character_teleport_data, read_teleport_data_for_names
 from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FAINT, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_CARD_TITLE, UI_FONT_SMALL, UI_INPUT_BG, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SPACE_SM, UI_SUCCESS, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_TEXT, UI_TIP_BG, UI_TIP_BORDER, UI_WARN, UI_WARN_DARK
 from .widgets import Card, Pill, ScrollFrame, bind_accordion_header, bind_wraplength, copy_follow_macro, make_dialog_footer, make_dialog_header, make_flat_button, make_focusable, make_form_row, make_info_block, make_keycap, set_activation_guard, set_button_enabled, set_button_kind, set_pill, setup_ttk_styles, style_tab_button
+
+
+def _hide_window_for_first_layout(win):
+    """首次显示前隐藏窗口，避免用户看到中间尺寸/默认位置的闪烁；返回是否使用透明隐藏。"""
+    try:
+        win.attributes("-alpha", 0.0)
+        return True
+    except Exception:
+        try:
+            win.withdraw()
+        except Exception:
+            pass
+        return False
+
+
+def _reveal_window_after_layout(win, used_alpha):
+    try:
+        if used_alpha:
+            win.attributes("-alpha", 1.0)
+        else:
+            win.deiconify()
+    except Exception:
+        try:
+            win.deiconify()
+        except Exception:
+            pass
 
 
 class KeySettingsDialog:
@@ -53,7 +81,11 @@ class KeySettingsDialog:
         self.tab_frames = {}
         self.tab_btns = {}
 
+        self._closed = False
+        self._uniform_content_h = None
+        self._fit_geometry = None
         self.top = tk.Toplevel(app.root)
+        self._alpha_hidden = _hide_window_for_first_layout(self.top)
         self.top.title("键位设置")
         self.top.configure(bg=UI_BG)
         self.top.resizable(True, True)
@@ -62,21 +94,34 @@ class KeySettingsDialog:
         self._build()
         self._refresh()
         self._switch_tab(initial_tab)
-        self.top.grab_set()
-        self.top.update_idletasks()
-        self._fit_dialog(initial_tab)
         try:
-            self.top.after(50, self._settle_fit)
-            self.top.after(140, self._settle_fit)
+            self._fit_dialog(initial_tab, measure=False)
+            self.top.after(20, self._finish_open)
         except Exception:
             pass
 
-    def _settle_fit(self):
+    def _finish_open(self):
+        """在透明隐藏状态下完成页签真实内容测量与最终几何设置，再一次性显示。"""
         try:
-            if self.top.winfo_exists():
-                self._fit_dialog(self.active_tab)
+            if getattr(self, "_closed", False) or not self.top.winfo_exists():
+                return
+            self.top.update_idletasks()
+            self._uniform_content_h = None
+            self._fit_dialog(self.active_tab)
+            self.top.update_idletasks()
+            try:
+                self.scroll.sync_scrollbar()
+            except Exception:
+                pass
+            self.top.update_idletasks()
+            _reveal_window_after_layout(self.top, self._alpha_hidden)
+            try:
+                self.top.lift()
+                self.top.grab_set()
+            except Exception:
+                pass
         except Exception:
-            pass
+            _reveal_window_after_layout(self.top, getattr(self, "_alpha_hidden", False))
 
     def _show_tab_only(self, key):
         """只显示指定页签内容框架（不改变窗口尺寸）。"""
@@ -87,8 +132,8 @@ class KeySettingsDialog:
             elif frame.winfo_manager() == "pack":
                 frame.pack_forget()
 
-    def _fit_dialog(self, key=None):
-        """按常规页签（基础/放行/移动）中最高内容统一弹窗高度并居中；场地技能宏在统一高度内滚动，切换页签不再改变窗口大小。"""
+    def _fit_dialog(self, key=None, measure=True):
+        """按常规页签（基础/放行/移动）中最高内容确定一次统一高度；测量与首次显隐都在隐藏态完成。"""
         try:
             wa = get_work_area()
             if wa:
@@ -123,31 +168,35 @@ class KeySettingsDialog:
                 return x, y
 
             cur_w = self.top.winfo_width()
+            cur_h = self.top.winfo_height()
             if cur_w != w:
                 x, y = _center(min_h)
                 self.top.geometry("%dx%d+%d+%d" % (w, min_h, x, y))
-            self.top.update_idletasks()
-            # 依次临时显示常规页签测量内容高度，取最高者作为统一高度（场地技能宏页签在统一高度内滚动）
-            body = self.scroll.body
-            active = self.active_tab
-            max_content_h = 0
-            try:
-                for k in self.tab_frames:
-                    if k == "ground":
-                        continue
-                    self._show_tab_only(k)
-                    self.top.update_idletasks()
-                    try:
-                        max_content_h = max(max_content_h, int(body.winfo_reqheight()))
-                    except Exception:
-                        pass
-            finally:
-                self._show_tab_only(active)
                 self.top.update_idletasks()
+            if measure and self._uniform_content_h is None:
+                # 在窗口隐藏（初始 alpha=0）时完成常规页签高度测量并缓存，避免可见态来回切换页签闪烁
+                body = self.scroll.body
+                active = self.active_tab
+                max_content_h = 0
+                try:
+                    for k in self.tab_frames:
+                        if k == "ground":
+                            continue
+                        self._show_tab_only(k)
+                        self.top.update_idletasks()
+                        try:
+                            max_content_h = max(max_content_h, int(body.winfo_reqheight()))
+                        except Exception:
+                            pass
+                finally:
+                    self._show_tab_only(active)
+                    self.top.update_idletasks()
+                self._uniform_content_h = max_content_h
+            content_h = self._uniform_content_h or 0
             footer_h = 0
             if getattr(self, "footer", None) is not None:
                 footer_h = self.footer.winfo_reqheight() + scale_px(8) + scale_px(14) + 1
-            desired = max_content_h + footer_h + scale_px(4)
+            desired = content_h + footer_h + scale_px(4) if measure else min_h
             h = min(max(desired, min_h), max_h)
             x, y = _center(h)
             geom = "%dx%d+%d+%d" % (w, h, x, y)
@@ -807,6 +856,7 @@ class KeySettingsDialog:
         self._close()
 
     def _close(self):
+        self._closed = True
         self.app.key_dialog = None
         try:
             self.top.grab_release()
@@ -824,15 +874,27 @@ class TeleportSettingsDialog:
     def __init__(self, app):
         self.app = app
         self.top = tk.Toplevel(app.root)
+        self._alpha_hidden = _hide_window_for_first_layout(self.top)
+        self._closed = False
+        self._initializing = True
+        self._initial_read_pending = True
+        self._auto_fit_pending = False
+        self._suppress_scroll_until_fit = False
+        self._fit_geometry = None
+        self._vbar_spacer = None
         self.top.title("自动传送设置")
         self.top.configure(bg=UI_BG)
         self.top.resizable(True, True)
         self.top.transient(app.root)
         self.top.protocol("WM_DELETE_WINDOW", self._close)
         self.draft_profiles = sanitize_teleport_profiles(getattr(app, "teleport_profiles", {}) or {})
+        self._detect_job_seq = 0
+        self._live_job_seq = 0
+        self._static_built = False
+        # 先用上次检测缓存立即填充候选角色，避免打开时同步扫描内存卡界面；后台会再刷新一次
         self.detected_names = []
         try:
-            for _hwnd, _pid, nm in detect_ffxiv_character_names():
+            for _hwnd, _pid, nm in get_last_detected_character_names():
                 nm = sanitize_character_name(nm)
                 if nm and nm not in self.detected_names:
                     self.detected_names.append(nm)
@@ -891,17 +953,38 @@ class TeleportSettingsDialog:
         except Exception:
             pass
         try:
-            self.top.grab_set()
+            self.top.after(20, self._finish_open)
         except Exception:
-            pass
+            self._finish_open()
+
+    def _finish_open(self):
+        """在透明隐藏状态下完成最终布局与滚动条同步，再一次性显示并启动后台读取。"""
         try:
-            self.top.after(70, self._settle_layout)
+            if getattr(self, "_closed", False) or not self.top.winfo_exists():
+                return
+            self.top.update_idletasks()
+            self._fit()
+            self.top.update_idletasks()
+            try:
+                self._sync_scrollbar(force=True)
+            except Exception:
+                pass
+            self.top.update_idletasks()
+            self._initializing = False
+            self._revealed = True
+            _reveal_window_after_layout(self.top, self._alpha_hidden)
+            try:
+                self.top.lift()
+                self.top.grab_set()
+            except Exception:
+                pass
+            try:
+                self.top.after(10, self._start_initial_detect)
+            except Exception:
+                pass
         except Exception:
-            pass
-        try:
-            self.top.after(150, self._refresh_live_statuses)
-        except Exception:
-            pass
+            self._initializing = False
+            _reveal_window_after_layout(self.top, getattr(self, "_alpha_hidden", False))
 
     def _load_profile_into_ui(self, name):
         name = sanitize_character_name(name)
@@ -954,6 +1037,79 @@ class TeleportSettingsDialog:
         for name, btn in getattr(self, "profile_tabs", {}).items():
             active = (name == self.profile_cur)
             style_tab_button(btn, active, indicators.get(name), indicator_bg=UI_CARD)
+
+    def _rebuild_profile_tab_buttons(self):
+        row = getattr(self, "tabs_row", None)
+        if row is None:
+            return
+        try:
+            for child in row.winfo_children():
+                child.destroy()
+        except Exception:
+            pass
+        self.profile_tabs = {}
+        self.profile_tab_indicators = {}
+        for name in self.profile_values:
+            if name == "未绑定":
+                continue
+            holder = tk.Frame(row, bg=UI_CARD)
+            holder.pack(side="left", padx=(0, scale_px(4)))
+            btn = tk.Button(holder, text=name, command=lambda n=name: self._select_profile(n),
+                            font=(UI_FONT, 10, "bold"), relief="flat", bd=0,
+                            highlightthickness=1, highlightbackground=UI_BORDER, highlightcolor=UI_PRIMARY,
+                            padx=scale_px(12), pady=scale_px(5), cursor="hand2", takefocus=1)
+            btn.pack()
+            self._bind_return_invoke(btn)
+            ind = tk.Frame(holder, bg=UI_CARD, height=scale_px(2))
+            ind.pack(fill="x")
+            self.profile_tabs[name] = btn
+            self.profile_tab_indicators[name] = ind
+        self._refresh_profile_tabs()
+
+    def _apply_detected_names(self, detected_names):
+        """后台检测完成后在主线程刷新候选下拉与角色页签，不阻塞界面。"""
+        if getattr(self, "_closed", False):
+            return
+        names = []
+        for raw in detected_names or []:
+            nm = sanitize_character_name(raw)
+            if nm and nm not in names:
+                names.append(nm)
+        self.detected_names = names
+        main_n = str(self.main_name_var.get() or "").strip()
+        alt_n = str(self.alt_name_var.get() or "").strip()
+        name_values = ["未绑定"] + list(names)
+        for cur in (main_n, alt_n):
+            if cur and cur != "未绑定" and cur not in name_values:
+                name_values.append(cur)
+        self.name_values = name_values
+        for combo in (getattr(self, "main_combo", None), getattr(self, "alt_combo", None)):
+            if combo is not None:
+                try:
+                    combo.configure(values=name_values)
+                except Exception:
+                    pass
+        profile_names = []
+        for nm in list(names) + [main_n, alt_n] + list(self.draft_profiles.keys()):
+            nm = sanitize_character_name(nm)
+            if nm and nm != "未绑定" and nm not in profile_names:
+                profile_names.append(nm)
+        if not profile_names:
+            profile_names = ["未绑定"]
+        changed = (profile_names != self.profile_values)
+        self.profile_values = profile_names
+        cur = sanitize_character_name(self.profile_cur) or "未绑定"
+        if cur not in profile_names:
+            if cur != "未绑定":
+                self._flush_ui_to_draft()
+            default_profile = alt_n if alt_n in profile_names else (
+                main_n if main_n in profile_names else profile_names[0])
+            self._load_profile_into_ui(default_profile)
+            changed = True
+        if changed:
+            self._rebuild_profile_tab_buttons()
+        self._refresh_binding_hint()
+        self._refresh_profile_tabs()
 
     def _select_profile(self, name):
         name = sanitize_character_name(name)
@@ -1356,6 +1512,8 @@ class TeleportSettingsDialog:
         try:
             if event.widget is not self.top:
                 return
+            if self._initializing or not getattr(self, "_revealed", True) and self._alpha_hidden:
+                return
             if event.width <= 1 or event.height <= 1:
                 return
             size = (event.width, event.height)
@@ -1382,9 +1540,14 @@ class TeleportSettingsDialog:
         self._auto_fit_height()
 
     def _auto_fit_height(self):
-        """状态行变化时仅调整窗口高度（保持顶部位置不动），避免默认状态下出现滚动条。"""
+        """状态行变化时仅调整窗口高度（保持顶部位置不动）；首轮读取完成前不调整，避免打开时连续跳动。"""
         try:
+            if getattr(self, "_initializing", False) or getattr(self, "_initial_read_pending", False):
+                self._auto_fit_pending = True
+                return
             if self._user_resized or self.advanced_open:
+                self._suppress_scroll_until_fit = False
+                self._sync_scrollbar()
                 return
             if not self.top.winfo_exists():
                 return
@@ -1403,36 +1566,59 @@ class TeleportSettingsDialog:
             footer_h = self.footer.winfo_reqheight() + scale_px(22)
             desired = min(max(scale_px(380), body_h + footer_h + scale_px(4)), max_h)
             if abs(desired - cur_h) < 2:
-                self._sync_scrollbar()
+                self._suppress_scroll_until_fit = False
+                self._schedule_scrollbar_sync()
                 return
             x, y = self.top.winfo_x(), self.top.winfo_y()
             self._auto_size = (cur_w, desired)
             self._auto_sizes.add((cur_w, desired))
-            self.top.geometry("%dx%d+%d+%d" % (cur_w, desired, x, y))
+            self._fit_geometry = "%dx%d+%d+%d" % (cur_w, desired, x, y)
+            self.top.geometry(self._fit_geometry)
             self.top.update_idletasks()
-            self._sync_scrollbar()
+            self._suppress_scroll_until_fit = False
+            # 等几何与卡片宽度稳定后再决定是否显示滚动条，避免先显后隐的闪烁
+            self._schedule_scrollbar_sync()
         except Exception:
             pass
 
-    def _sync_scrollbar(self):
-        """内容未超出可视区域时隐藏滚动条，展开高级或小屏放不下时再显示。"""
+    def _sync_scrollbar(self, force=False):
+        """内容未超出可视区域时隐藏滚动条；使用固定宽度占位槽，显隐不改变正文宽度。"""
         try:
+            if not force and (getattr(self, "_initializing", False)
+                              or getattr(self, "_initial_read_pending", False)
+                              or getattr(self, "_suppress_scroll_until_fit", False)):
+                return
             canvas = self.scroll.canvas
             body = self.scroll.body
             vbar = self.scroll.vbar
             if not canvas.winfo_exists() or not body.winfo_exists():
                 return
+            if self._vbar_spacer is None:
+                try:
+                    bar_w = int(float(vbar.cget("width")))
+                except Exception:
+                    bar_w = max(6, scale_px(10))
+                self._vbar_spacer = tk.Frame(self.scroll, bg=UI_BG, width=bar_w, height=1)
+                self._vbar_spacer.pack_propagate(False)
+            spacer = self._vbar_spacer
             canvas.update_idletasks()
             body.update_idletasks()
             for _ in range(2):
                 need = body.winfo_reqheight() > max(1, canvas.winfo_height()) + 1
-                mapped = bool(vbar.winfo_ismapped())
-                if need == mapped:
+                vbar_shown = (vbar.winfo_manager() == "pack")
+                spacer_shown = (spacer.winfo_manager() == "pack")
+                if need == vbar_shown and (not need) == spacer_shown:
                     break
                 if need:
-                    vbar.pack(side="right", fill="y")
+                    if spacer_shown:
+                        spacer.pack_forget()
+                    if not vbar_shown:
+                        vbar.pack(side="right", fill="y")
                 else:
-                    vbar.pack_forget()
+                    if vbar_shown:
+                        vbar.pack_forget()
+                    if not spacer_shown:
+                        spacer.pack(side="right", fill="y")
                     canvas.yview_moveto(0.0)
                 canvas.update_idletasks()
                 body.update_idletasks()
@@ -1453,21 +1639,26 @@ class TeleportSettingsDialog:
             max_h = max(scale_px(420), wa_h - scale_px(40))
             min_h = min(scale_px(380), max_h)
             x = wa_x + max(0, (wa_w - w) // 2)
-            y = wa_y + max(0, (wa_h - min_h) // 2)
-            self._auto_size = (w, min_h)
-            self._auto_sizes.add((w, min_h))
-            self.top.geometry("%dx%d+%d+%d" % (w, min_h, x, y))
-            self.top.update_idletasks()
+            cur_w, cur_h = self.top.winfo_width(), self.top.winfo_height()
+            if cur_w != w:
+                y = wa_y + max(0, (wa_h - min_h) // 2)
+                self._auto_size = (w, min_h)
+                self._auto_sizes.add((w, min_h))
+                self.top.geometry("%dx%d+%d+%d" % (w, min_h, x, y))
+                self.top.update_idletasks()
             body_h = self.scroll.body.winfo_reqheight()
             footer_h = self.footer.winfo_reqheight() + scale_px(22)
             desired = max(min_h, body_h + footer_h + scale_px(4))
             h = min(desired, max_h)
             y = wa_y + max(0, (wa_h - h) // 2)
+            geom = "%dx%d+%d+%d" % (w, h, x, y)
             self._auto_size = (w, h)
             self._auto_sizes.add((w, h))
-            self.top.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            if getattr(self, "_fit_geometry", None) != geom or (abs(cur_h - h) > 1 and cur_w == w):
+                self._fit_geometry = geom
+                self.top.geometry(geom)
             self.top.update_idletasks()
-            self._sync_scrollbar()
+            self._sync_scrollbar(force=True)
         except Exception:
             pass
 
@@ -1630,21 +1821,8 @@ class TeleportSettingsDialog:
 
         tabs_row = tk.Frame(rbody2, bg=UI_CARD)
         tabs_row.pack(fill="x", pady=(scale_px(4), scale_px(2)))
-        for name in self.profile_values:
-            if name == "未绑定":
-                continue
-            holder = tk.Frame(tabs_row, bg=UI_CARD)
-            holder.pack(side="left", padx=(0, scale_px(4)))
-            btn = tk.Button(holder, text=name, command=lambda n=name: self._select_profile(n),
-                            font=(UI_FONT, 10, "bold"), relief="flat", bd=0,
-                            highlightthickness=1, highlightbackground=UI_BORDER, highlightcolor=UI_PRIMARY,
-                            padx=scale_px(12), pady=scale_px(5), cursor="hand2", takefocus=1)
-            btn.pack()
-            self._bind_return_invoke(btn)
-            ind = tk.Frame(holder, bg=UI_CARD, height=scale_px(2))
-            ind.pack(fill="x")
-            self.profile_tabs[name] = btn
-            self.profile_tab_indicators[name] = ind
+        self.tabs_row = tabs_row
+        self._rebuild_profile_tab_buttons()
 
         housing_head = tk.Frame(rbody2, bg=UI_CARD)
         housing_head.pack(fill="x", pady=(scale_px(3), scale_px(1)))
@@ -1708,43 +1886,9 @@ class TeleportSettingsDialog:
                               state="readonly", width=18, style="Teleport.TCombobox",
                               font=UI_FONT_BODY, takefocus=1)
             cb.pack(side="left", padx=(scale_px(4), 0))
-        tk.Label(self.advanced_body, text="静态以太之光（手动回退）",
-                 bg=UI_CARD, fg=UI_TEXT, font=UI_FONT_CARD_TITLE).pack(
-                     anchor="w", pady=(scale_px(8), scale_px(2)))
-        adv_btns = tk.Frame(self.advanced_body, bg=UI_CARD)
-        adv_btns.pack(fill="x", pady=(scale_px(2), scale_px(4)))
-        sel_all = make_flat_button(adv_btns, "全选静态条目", self._select_all, "secondary",
-                                   font=UI_FONT_SMALL, padx=8, pady=3)
-        sel_all.pack(side="left")
-        self._make_focusable(sel_all)
-        clr_all = make_flat_button(adv_btns, "清空静态条目", self._clear_all, "ghost",
-                                   font=UI_FONT_SMALL, padx=8, pady=3)
-        clr_all.pack(side="left", padx=(scale_px(5), 0))
-        self._make_focusable(clr_all, base_bg=UI_CARD)
-        current_region = None
-        grid = None
-        col = 0
-        for order, aid, name, region, zone, map_id, territory in AETHERITE_CATALOG:
-            if region != current_region:
-                current_region = region
-                tk.Label(self.advanced_body, text="%s" % region, bg=UI_CARD, fg=UI_MUTED_STRONG,
-                         font=(UI_FONT, 9, "bold")).pack(anchor="w", pady=(scale_px(6), 0))
-                grid = tk.Frame(self.advanced_body, bg=UI_CARD)
-                grid.pack(fill="x")
-                grid.grid_columnconfigure(0, weight=1)
-                grid.grid_columnconfigure(1, weight=1)
-                col = 0
-                row_i = 0
-            text = "%s（%s）" % (name, zone) if zone and zone != name else name
-            cb = tk.Checkbutton(grid, text=text, variable=self.vars[aid], bg=UI_CARD,
-                                activebackground=UI_CARD, activeforeground=UI_TEXT,
-                                selectcolor=UI_INPUT_BG, highlightthickness=0, bd=0,
-                                font=UI_FONT_SMALL, anchor="w", justify="left", takefocus=0)
-            cb.grid(row=row_i, column=col, sticky="w", padx=(0, scale_px(10)), pady=scale_px(1))
-            col += 1
-            if col >= 2:
-                col = 0
-                row_i += 1
+        # 静态以太之光 107 个复选框延迟到首次展开“高级 / 回退设置”时再创建，避免打开弹窗时白卡顿
+        self._static_host = tk.Frame(self.advanced_body, bg=UI_CARD)
+        self._static_host.pack(fill="x")
 
         # 监听展示相关变量变化，只刷新展示层
         self.bidirectional_var.trace_add("write", lambda *a: self._refresh_direction_ui())
@@ -1775,10 +1919,58 @@ class TeleportSettingsDialog:
         self._make_focusable(save_btn, primary=True)
         self._make_focusable(cancel_btn)
 
+    def _ensure_static_grid(self):
+        """首次展开高级/回退设置时再创建 107 个静态以太之光复选框，避免打开弹窗时卡顿。"""
+        if getattr(self, "_static_built", False):
+            return
+        self._static_built = True
+        host = getattr(self, "_static_host", None)
+        if host is None:
+            return
+        tk.Label(host, text="静态以太之光（手动回退）",
+                 bg=UI_CARD, fg=UI_TEXT, font=UI_FONT_CARD_TITLE).pack(
+                     anchor="w", pady=(scale_px(8), scale_px(2)))
+        adv_btns = tk.Frame(host, bg=UI_CARD)
+        adv_btns.pack(fill="x", pady=(scale_px(2), scale_px(4)))
+        sel_all = make_flat_button(adv_btns, "全选静态条目", self._select_all, "secondary",
+                                   font=UI_FONT_SMALL, padx=8, pady=3)
+        sel_all.pack(side="left")
+        self._make_focusable(sel_all)
+        clr_all = make_flat_button(adv_btns, "清空静态条目", self._clear_all, "ghost",
+                                   font=UI_FONT_SMALL, padx=8, pady=3)
+        clr_all.pack(side="left", padx=(scale_px(5), 0))
+        self._make_focusable(clr_all, base_bg=UI_CARD)
+        current_region = None
+        grid = None
+        col = 0
+        row_i = 0
+        for order, aid, name, region, zone, map_id, territory in AETHERITE_CATALOG:
+            if region != current_region:
+                current_region = region
+                tk.Label(host, text="%s" % region, bg=UI_CARD, fg=UI_MUTED_STRONG,
+                         font=(UI_FONT, 9, "bold")).pack(anchor="w", pady=(scale_px(6), 0))
+                grid = tk.Frame(host, bg=UI_CARD)
+                grid.pack(fill="x")
+                grid.grid_columnconfigure(0, weight=1)
+                grid.grid_columnconfigure(1, weight=1)
+                col = 0
+                row_i = 0
+            text = "%s（%s）" % (name, zone) if zone and zone != name else name
+            cb = tk.Checkbutton(grid, text=text, variable=self.vars[aid], bg=UI_CARD,
+                                activebackground=UI_CARD, activeforeground=UI_TEXT,
+                                selectcolor=UI_INPUT_BG, highlightthickness=0, bd=0,
+                                font=UI_FONT_SMALL, anchor="w", justify="left", takefocus=0)
+            cb.grid(row=row_i, column=col, sticky="w", padx=(0, scale_px(10)), pady=scale_px(1))
+            col += 1
+            if col >= 2:
+                col = 0
+                row_i += 1
+
     def _toggle_advanced(self):
         self.advanced_open = not self.advanced_open
         try:
             if self.advanced_open:
+                self._ensure_static_grid()
                 self.advanced_body.pack(fill="x", pady=(scale_px(4), 0))
                 self.adv_arrow.configure(text="▾")
             else:
@@ -1862,18 +2054,114 @@ class TeleportSettingsDialog:
             status["housing_count"] = len(housing)
         self.live_status[name] = status
 
+    def _run_bg(self, work, on_done):
+        """在主线程外执行只读/探测任务，回到 Tk 主线程再更新界面。"""
+        q = queue.Queue()
+
+        def worker():
+            try:
+                res = work()
+            except Exception as e:
+                res = {"__error__": repr(e)}
+            try:
+                q.put(res)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        def poll():
+            if getattr(self, "_closed", False):
+                return
+            try:
+                if not self.top.winfo_exists():
+                    return
+            except Exception:
+                return
+            try:
+                res = q.get_nowait()
+            except queue.Empty:
+                try:
+                    self.top.after(25, poll)
+                except Exception:
+                    pass
+                return
+            try:
+                on_done(res)
+            except Exception:
+                pass
+
+        try:
+            self.top.after(20, poll)
+        except Exception:
+            pass
+
+    def _start_initial_detect(self):
+        if getattr(self, "_closed", False):
+            return
+        self._detect_job_seq = getattr(self, "_detect_job_seq", 0) + 1
+        job = self._detect_job_seq
+
+        def done(res):
+            if getattr(self, "_closed", False) or job != self._detect_job_seq:
+                return
+            names = []
+            if isinstance(res, list):
+                for item in res:
+                    try:
+                        _h, _p, nm = item
+                        names.append(nm)
+                    except Exception:
+                        pass
+            self._apply_detected_names(names)
+            self._refresh_live_statuses()
+
+        self._run_bg(detect_ffxiv_character_names, done)
+
+    def _finish_initial_live(self):
+        """首轮异步读取完成后解除高度/滚动条抑制，并最多做一次稳定适配。"""
+        if not getattr(self, "_initial_read_pending", False):
+            return
+        try:
+            if getattr(self, "_auto_fit_pending", False):
+                # 先保持滚动条状态不变，等这一次高度适配完成后再统一同步
+                self._suppress_scroll_until_fit = True
+                self._initial_read_pending = False
+                self._auto_fit_pending = False
+                self._schedule_auto_height_fit()
+            else:
+                self._initial_read_pending = False
+                self._schedule_scrollbar_sync()
+        except Exception:
+            self._initial_read_pending = False
+
     def _refresh_live_statuses(self):
         names = [n for n in self.profile_values if n and n != "未绑定"]
         if not names:
             self.live_summary_var.set("实时读取：未检测到可绑定角色")
             self._apply_live_status_to_current()
+            self._finish_initial_live()
             return
         self.live_summary_var.set("实时读取：正在读取…")
-        for name in names:
-            ids, entries = read_character_teleport_data(name)
-            self._apply_live_result(name, ids, entries)
-        self._update_live_summary()
-        self._apply_live_status_to_current()
+        self._live_job_seq = getattr(self, "_live_job_seq", 0) + 1
+        job = self._live_job_seq
+
+        def done(res):
+            if getattr(self, "_closed", False) or job != self._live_job_seq:
+                return
+            data = res if isinstance(res, dict) and "__error__" not in res else {}
+            for name in names:
+                pair = data.get(name) if isinstance(data, dict) else None
+                if isinstance(pair, tuple) and len(pair) == 2:
+                    ids, entries = pair
+                else:
+                    ids, entries = None, None
+                self._apply_live_result(name, ids, entries)
+            self._update_live_summary()
+            self._apply_live_status_to_current()
+            self._finish_initial_live()
+
+        self._run_bg(lambda: read_teleport_data_for_names(names), done)
 
     def _auto_verify(self):
         """按当前配置角色名只读读取解锁位图与 Telepo 传送列表，自动校验静态与住宅条目。"""
@@ -1883,11 +2171,24 @@ class TeleportSettingsDialog:
             name = ""
         if not name or name == "未绑定":
             self.verify_var.set("实时解锁：请先选择或绑定角色")
+            self._finish_initial_live()
             return
-        ids, entries = read_character_teleport_data(name)
-        self._apply_live_result(name, ids, entries)
-        self._update_live_summary()
-        self._apply_live_status_to_current()
+        self.live_summary_var.set("实时读取：正在读取…")
+        self._live_job_seq = getattr(self, "_live_job_seq", 0) + 1
+        job = self._live_job_seq
+
+        def done(res):
+            if getattr(self, "_closed", False) or job != self._live_job_seq:
+                return
+            ids, entries = (None, None)
+            if isinstance(res, tuple) and len(res) == 2:
+                ids, entries = res
+            self._apply_live_result(name, ids, entries)
+            self._update_live_summary()
+            self._apply_live_status_to_current()
+            self._finish_initial_live()
+
+        self._run_bg(lambda: read_character_teleport_data(name), done)
 
     def _select_all(self):
         for v in self.vars.values():
@@ -1915,6 +2216,9 @@ class TeleportSettingsDialog:
         self._close()
 
     def _close(self):
+        self._closed = True
+        self._detect_job_seq = getattr(self, "_detect_job_seq", 0) + 1
+        self._live_job_seq = getattr(self, "_live_job_seq", 0) + 1
         try:
             self._hide_swap_tip()
         except Exception:

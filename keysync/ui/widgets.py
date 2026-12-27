@@ -686,13 +686,26 @@ class ScrollFrame(tk.Frame):
         self._autohide_vbar = bool(autohide_vbar)
         self._vbar_job = None
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0, takefocus=0)
-        self.vbar = tk.Scrollbar(
-            self, orient="vertical", command=self.canvas.yview,
-            width=max(6, scale_px(10)), bg=UI_BORDER, troughcolor=bg,
-            activebackground=UI_MUTED, relief="flat", bd=0, highlightthickness=0)
-        self.canvas.configure(yscrollcommand=self.vbar.set)
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.vbar.pack(side="right", fill="y")
+        bar_w = max(6, scale_px(10))
+        if self._autohide_vbar:
+            # 预留固定宽度滚动条槽位：显隐滚动条时正文宽度不变，避免内容重排/闪烁
+            self._vbar_gutter = tk.Frame(self, bg=bg, width=bar_w, height=1)
+            self._vbar_gutter.pack_propagate(False)
+            self.vbar = tk.Scrollbar(
+                self._vbar_gutter, orient="vertical", command=self.canvas.yview,
+                width=bar_w, bg=UI_BORDER, troughcolor=bg,
+                activebackground=UI_MUTED, relief="flat", bd=0, highlightthickness=0)
+            self.canvas.configure(yscrollcommand=self.vbar.set)
+            self._vbar_gutter.pack(side="right", fill="y")
+            self.canvas.pack(side="left", fill="both", expand=True)
+        else:
+            self.vbar = tk.Scrollbar(
+                self, orient="vertical", command=self.canvas.yview,
+                width=bar_w, bg=UI_BORDER, troughcolor=bg,
+                activebackground=UI_MUTED, relief="flat", bd=0, highlightthickness=0)
+            self.canvas.configure(yscrollcommand=self.vbar.set)
+            self.canvas.pack(side="left", fill="both", expand=True)
+            self.vbar.pack(side="right", fill="y")
         self.body = tk.Frame(self.canvas, bg=bg)
         self._win = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self.body.bind("<Configure>", self._on_body_configure)
@@ -738,11 +751,11 @@ class ScrollFrame(tk.Frame):
             self.body.update_idletasks()
             for _ in range(2):
                 need = self.body.winfo_reqheight() > max(1, self.canvas.winfo_height()) + 1
-                mapped = bool(self.vbar.winfo_ismapped())
-                if need == mapped:
+                shown = (self.vbar.winfo_manager() == "pack")
+                if need == shown:
                     break
                 if need:
-                    self.vbar.pack(side="right", fill="y")
+                    self.vbar.pack(side="top", fill="y", expand=True)
                 else:
                     self.vbar.pack_forget()
                     self.canvas.yview_moveto(0.0)

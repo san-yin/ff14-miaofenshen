@@ -6,10 +6,19 @@ import ctypes
 import math
 import re
 import struct
+import threading
 
 from .common import MODULEINFO, enumerate_ffxiv_windows, kernel32, psapi
 from .config import sanitize_character_name
 from .inject import find_process_module
+
+
+# 特征码解析结果缓存：同一游戏进程生命周期内静态地址不变，避免每次读取重复全模块扫描。
+# key = (pid, module_base, module_size)，仅缓存解析出的整数地址，不共享进程句柄。
+_PREPARE_CACHE = {}
+_PREPARE_CACHE_LOCK = threading.Lock()
+_LAST_DETECTED_CHARACTERS = []
+_LAST_DETECTED_LOCK = threading.Lock()
 
 
 # -------------------- 坐标读取（外部只读内存，不写游戏内存） --------------------
@@ -183,6 +192,25 @@ class FF14Memory:
         return hit, hit + lea_offset + 7 + disp
 
     def prepare(self):
+        key = (self.pid, self.base, self.size)
+        cached = None
+        with _PREPARE_CACHE_LOCK:
+            cached = _PREPARE_CACHE.get(key)
+        if cached is not None:
+            self.character_manager = cached["character_manager"]
+            self.game_main = cached["game_main"]
+            self.control = cached["control"]
+            self.ui_state = cached["ui_state"]
+            self.telepo = cached["telepo"]
+            self.agent_teleport = cached["agent_teleport"]
+            # 轻量校验读取，确认缓存地址仍可读且地图 ID 合理；失败则重新解析
+            try:
+                territory = self.u32(self.game_main + OFF_GAME_MAIN_TERRITORY)
+                if 0 < territory < 100000:
+                    self._ready = True
+                    return
+            except Exception:
+                pass
         _h1, self.character_manager = self.resolve(SIG_CHARACTER_MANAGER, 2)
         _h2, self.game_main = self.resolve(SIG_GAME_MAIN, 0)
         _h3, self.control = self.resolve(SIG_CONTROL, 0)
@@ -213,6 +241,17 @@ class FF14Memory:
         if not (0 < territory < 100000):
             raise RuntimeError("地图 ID 校验失败（读到 %d）" % territory)
         self._ready = True
+        # 仅当传送所需的 UIState/Telepo 也解析成功时缓存；局部失败时保留下次重试机会
+        if self.ui_state and self.telepo:
+            with _PREPARE_CACHE_LOCK:
+                _PREPARE_CACHE[key] = {
+                    "character_manager": self.character_manager,
+                    "game_main": self.game_main,
+                    "control": self.control,
+                    "ui_state": self.ui_state,
+                    "telepo": self.telepo,
+                    "agent_teleport": self.agent_teleport,
+                }
 
     def unlocked_aetheryte_ids(self):
         """只读读取 UIState 以太之光解锁位图，返回已置位的 Aetheryte 行号集合；不可用时返回 None。"""
@@ -368,6 +407,12 @@ TELEPORT_NAV_DOWN_VK = 0x62      # 小键盘 2
 TELEPORT_NAV_OK_VK = 0x60        # 小键盘 0
 
 
+def get_last_detected_character_names():
+    """返回最近一次 detect_ffxiv_character_names 的结果副本（供弹窗先展示缓存、后台刷新）。"""
+    with _LAST_DETECTED_LOCK:
+        return list(_LAST_DETECTED_CHARACTERS)
+
+
 def detect_ffxiv_character_names():
     """只读扫描当前 FF14 窗口的角色名，返回 [(hwnd, pid, name), ...]（用于自动传送角色绑定）。"""
     out = []
@@ -389,7 +434,19 @@ def detect_ffxiv_character_names():
                 except Exception:
                     pass
         out.append((hwnd, pid, name))
+    with _LAST_DETECTED_LOCK:
+        _LAST_DETECTED_CHARACTERS[:] = list(out)
     return out
+
+
+def _ordered_windows_for_name(want):
+    """优先返回最近检测到该角色名的窗口，减少在多个客户端间的无谓遍历。"""
+    windows = list(enumerate_ffxiv_windows())
+    with _LAST_DETECTED_LOCK:
+        pid_names = {pid: str(nm or "").strip() for _h, pid, nm in _LAST_DETECTED_CHARACTERS}
+    preferred = [w for w in windows if pid_names.get(w[1]) == want]
+    others = [w for w in windows if w not in preferred]
+    return preferred + others
 
 
 def read_character_teleport_data(character_name):
@@ -397,7 +454,7 @@ def read_character_teleport_data(character_name):
     want = sanitize_character_name(character_name)
     if not want:
         return None, None
-    for _hwnd, pid, _title in enumerate_ffxiv_windows():
+    for _hwnd, pid, _title in _ordered_windows_for_name(want):
         mem = None
         try:
             mem = FF14Memory(pid)
@@ -414,6 +471,41 @@ def read_character_teleport_data(character_name):
                 except Exception:
                     pass
     return None, None
+
+
+def read_teleport_data_for_names(character_names):
+    """批量读取多个角色的传送数据：每个 FF14 窗口只打开一次；返回 {name: (ids, entries)}。"""
+    wants = []
+    for raw in character_names or []:
+        nm = sanitize_character_name(raw)
+        if nm and nm != "未绑定" and nm not in wants:
+            wants.append(nm)
+    result = {nm: (None, None) for nm in wants}
+    remaining = set(wants)
+    if not remaining:
+        return result
+    for _hwnd, pid, _title in enumerate_ffxiv_windows():
+        if not remaining:
+            break
+        mem = None
+        try:
+            mem = FF14Memory(pid)
+            mem.prepare()
+            snap = mem.snapshot()
+            if snap and snap.get("ok"):
+                name = str(snap.get("name") or "").strip()
+                if name in remaining:
+                    result[name] = (mem.unlocked_aetheryte_ids(), mem.teleport_list())
+                    remaining.discard(name)
+        except Exception:
+            pass
+        finally:
+            if mem is not None:
+                try:
+                    mem.close()
+                except Exception:
+                    pass
+    return result
 
 
 def read_unlocked_aetherytes_for_character(character_name):
