@@ -14,7 +14,7 @@ import ctypes.wintypes as wintypes
 from .common import APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, HC_ACTION, HOOKPROC, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2, MSLLHOOKSTRUCT, RAWINPUTDEVICE, RIDEV_INPUTSINK, RID_INPUT, VK_BACK, VK_DELETE, VK_ESCAPE, VK_F10, VK_F12, VK_F9, VK_G, VK_RCONTROL, VK_RMENU, VK_SPACE, WATCHDOG_MIN_RAW_NET, WATCHDOG_WINDOW_SEC, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WNDPROC, analyze_cursor_samples, clip_confined, cursor_showing, describe_hwnd, diag_log, enumerate_ffxiv_windows, format_binding, format_hotkey, get_clip_rect, get_fg_capture_hwnd, get_virtual_screen_rect, get_work_area, hotkey_mod_bit, kernel32, post_key_message, release_cursor_clip, release_window_mouse, user32, vk_display_name, window_pid, winmm
 from .config import AETHERITE_CATALOG, CALIB_DEFAULT_DEVIATION, _teleport_entry_matches_main, build_ground_macro_text, format_aetherite_entry, normalize_calib_strategy, resolve_teleport_target, resolve_teleport_target_from_teleport_list, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_whitelist
 from .inject import InjectedClient, discover_dinput_vtables
-from .memory import CALIB_BLOCKED_VKS, CALIB_CONNECT_BACKOFF, CALIB_READ_BACKOFF, CALIB_STOP_DIST, CALIB_SWITCH_GRACE, CALIB_TICK, CALIB_TRAIL_GAP, CALIB_TRAIL_MAX_AGE, CALIB_TURN_PIVOT, CALIB_TURN_START, CALIB_TURN_STOP, CALIB_TURN_WALK_ON, FF14Memory, TELEPORT_CLOSE_WAIT, TELEPORT_CONFIRM_RETRIES, TELEPORT_CONFIRM_WAIT, TELEPORT_FAIL_COOLDOWN, TELEPORT_LAND_TIMEOUT, TELEPORT_NAV_DOWN_VK, TELEPORT_NAV_GAP, TELEPORT_NAV_HOLD, TELEPORT_NAV_OK_VK, TELEPORT_OPEN_WAIT, TELEPORT_RETRY_GRACE, TELEPORT_STABLE, TELEPORT_TICK, VK_LEFT, VK_RIGHT, VK_W, _wrap_pi
+from .memory import CALIB_BLOCKED_VKS, CALIB_CONNECT_BACKOFF, CALIB_READ_BACKOFF, CALIB_STOP_DIST, CALIB_SWITCH_GRACE, CALIB_TICK, CALIB_TRAIL_GAP, CALIB_TRAIL_MAX_AGE, CALIB_TURN_PIVOT, CALIB_TURN_START, CALIB_TURN_STOP, CALIB_TURN_WALK_ON, FF14Memory, TELEPORT_CLOSE_WAIT, TELEPORT_CONFIRM_RETRIES, TELEPORT_CONFIRM_WAIT, TELEPORT_FAIL_COOLDOWN, TELEPORT_LAND_TIMEOUT, TELEPORT_NAV_DOWN_VK, TELEPORT_NAV_GAP, TELEPORT_NAV_HOLD, TELEPORT_NAV_OK_VK, TELEPORT_NAV_SETTLE, TELEPORT_OPEN_WAIT, TELEPORT_RETRY_GRACE, TELEPORT_STABLE, TELEPORT_TICK, VK_LEFT, VK_RIGHT, VK_W, _wrap_pi
 
 
 # -------------------- 同步引擎 --------------------
@@ -2433,6 +2433,8 @@ class AutoTeleporter:
             return False, "自动传送失败：向小号窗口发送传送菜单键失败"
         if not self._wait_menu_state(hwnd, True, TELEPORT_OPEN_WAIT):
             return False, "自动传送失败：传送菜单未能重新打开" if not self._aborted() else "自动传送已取消"
+        if not self._sleep_checked(TELEPORT_NAV_SETTLE):
+            return False, "自动传送已取消"
         self._set_status("自动传送中：正在选择目的地…")
         steps = max(0, idx)
         diag_log("自动传送步骤：菜单已重开，开始下移 %d 次（hold=%.0fms gap=%.0fms）" % (
@@ -2445,6 +2447,8 @@ class AutoTeleporter:
             if i == steps - 1:
                 diag_log("自动传送步骤：已完成 %d 次下移，准备确认" % steps)
         self._set_status("自动传送中：正在确认并等待落地校验…")
+        if not self._sleep_checked(TELEPORT_NAV_SETTLE):
+            return False, "自动传送已取消"
         if self._aborted():
             return False, "自动传送已取消"
         if not self._tap(hwnd, TELEPORT_NAV_OK_VK):
@@ -2452,8 +2456,9 @@ class AutoTeleporter:
         started = False
         deadline = time.perf_counter() + TELEPORT_CONFIRM_WAIT
         while time.perf_counter() < deadline:
-            if self._aborted():
-                return False, "自动传送已取消"
+            # 确认已经发出：之后即使前台暂时切走也继续等待咏唱/读图，不再取消本次传送
+            if self._hard_aborted():
+                return False, "自动传送已取消（同步关闭/程序退出）"
             snap = self._snapshot(hwnd)
             if snap and snap.get("ok"):
                 if snap.get("teleporting") or (not snap.get("loaded")) or _teleport_entry_matches_main(
@@ -2462,9 +2467,8 @@ class AutoTeleporter:
                     break
             time.sleep(0.08)
         diag_log("自动传送步骤：已发送确认（started=%s），进入落地等待" % started)
-        # 传送有咏唱/读条时间，期间地图与 loaded 可能暂未变化；不能立刻补按 0，
-        # 否则会在咏唱中多触发按键（日志里的“咏唱状态下无法进行该操作”）。
-        # 只有等待一段咏唱宽限期仍无任何变化时，才补按确认以兼容费用/使用券弹窗。
+        # 传送有咏唱/读条时间，期间地图与 loaded 可能暂未变化（实测确认到落地约 7~8 秒）；
+        # 不能过早补按 0，否则会落在咏唱期内。等待 10 秒仍无变化才补按一次确认以兼容费用/使用券弹窗。
         return self._wait_landing(hwnd, entry, target_name, allow_retry=not started,
                                   start_map=follower_snap.get("map_id") if isinstance(follower_snap, dict) else None,
                                   start_territory=follower_snap.get("territory") if isinstance(follower_snap, dict) else None)
@@ -2490,7 +2494,7 @@ class AutoTeleporter:
                         target_name, snap.get("map_id"))
                 if not loaded or snap.get("teleporting"):
                     started = True
-                    retry_at = None  # 已进入咏唱/读图/传送流程，不再补确认
+                    retry_at = None  # 已进入读图/传送流程，不再补确认
                 elif start_map is not None and map_id != start_map:
                     started = True
                     retry_at = None
@@ -2500,17 +2504,12 @@ class AutoTeleporter:
                     return False, "自动传送失败：落点不符（目标 %s，小号当前地图 ID %s），已停止等待" % (
                         target_name, map_id)
             now = time.perf_counter()
-            if not started and self._aborted():
-                return False, "自动传送已取消（执行期间前台离开控制窗口）"
-            if retry_at is not None and now >= retry_at and not started:
-                if retries_left <= 0:
-                    return False, "自动传送失败：确认未生效（补按确认后仍未开始传送），小号当前地图 ID %s" % (
-                        last_map if last_map is not None else "?")
+            if retry_at is not None and now >= retry_at and not started and retries_left > 0:
                 retries_left -= 1
-                if not self._aborted():
-                    diag_log("自动传送步骤：补按确认（剩余 %d 次）" % retries_left)
-                    self._tap(hwnd, TELEPORT_NAV_OK_VK)
-                retry_at = (now + TELEPORT_RETRY_GRACE) if retries_left > 0 else (now + TELEPORT_CONFIRM_WAIT)
+                diag_log("自动传送步骤：10 秒无读图/地图变化，补按确认一次")
+                self._tap(hwnd, TELEPORT_NAV_OK_VK)
+                retry_at = None
+            # 确认后不再因前台切换取消等待；若补按后仍无变化，由 30 秒超时收尾
             time.sleep(0.18)
         return False, "自动传送失败：等待落地校验超时（目标 %s，小号当前地图 ID %s）" % (
             target_name, last_map if last_map is not None else "?")

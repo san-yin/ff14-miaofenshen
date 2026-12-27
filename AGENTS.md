@@ -34,7 +34,7 @@
 
 ## 验证与打包
 ```powershell
-python -m pytest -q        # 纯逻辑测试、兼容层契约与接口测试，当前 73 项
+python -m pytest -q        # 纯逻辑测试、兼容层契约与接口测试，当前 74 项
 python -m compileall -q keysync ffxiv_keysync.py tests
 python -m pyflakes keysync tests
 ```

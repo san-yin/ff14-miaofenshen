@@ -87,19 +87,18 @@ def test_wait_landing_success_after_loading(monkeypatch):
     taps = []
     at._tap = lambda hwnd, vk: taps.append(vk) or True
     ok, msg = at._wait_landing(123, ENTRY, "利姆萨·罗敏萨下层甲板",
-                               allow_retry=False, start_map=2, start_territory=132)
+                               allow_retry=True, start_map=2, start_territory=132)
     assert ok is True
     assert "自动传送完成" in msg and "地图 ID 12" in msg
-    assert taps == []
+    assert taps == []  # 读图开始后不再补按
 
 
-def test_wait_landing_confirmation_lost_retries_then_fails(monkeypatch):
+def test_wait_landing_retry_once_at_10s_then_timeout(monkeypatch):
     fake_time = _FakeTime()
     monkeypatch.setattr(engmod, "time", fake_time)
-    monkeypatch.setattr(engmod, "TELEPORT_LAND_TIMEOUT", 20.0)
-    monkeypatch.setattr(engmod, "TELEPORT_RETRY_GRACE", 4.0)
-    monkeypatch.setattr(engmod, "TELEPORT_CONFIRM_RETRIES", 2)
-    monkeypatch.setattr(engmod, "TELEPORT_CONFIRM_WAIT", 1.0)
+    monkeypatch.setattr(engmod, "TELEPORT_LAND_TIMEOUT", 15.0)
+    monkeypatch.setattr(engmod, "TELEPORT_RETRY_GRACE", 10.0)
+    monkeypatch.setattr(engmod, "TELEPORT_CONFIRM_RETRIES", 1)
     _eng, at = _make_tp()
     at._snapshot = _seq_snapshot([_snap(2, loaded=True, territory=132)])
     taps = []
@@ -108,24 +107,42 @@ def test_wait_landing_confirmation_lost_retries_then_fails(monkeypatch):
     ok, msg = at._wait_landing(123, ENTRY, "利姆萨·罗敏萨下层甲板",
                                allow_retry=True, start_map=2, start_territory=132)
     assert ok is False
-    assert "确认未生效" in msg
-    assert taps == [engmod.TELEPORT_NAV_OK_VK, engmod.TELEPORT_NAV_OK_VK]
-    # 4s 第一次补按 + 4s 第二次补按 + 1s 最终观察 ≈ 9s，远小于 30s
-    assert 8.0 <= fake_time.t - t0 <= 12.0
+    assert "等待落地校验超时" in msg
+    assert taps == [engmod.TELEPORT_NAV_OK_VK]  # 只在 10 秒宽限后补按一次
+    assert 14.0 <= fake_time.t - t0 <= 16.5
 
 
-def test_wait_landing_aborts_when_foreground_leaves_before_start(monkeypatch):
+def test_confirm_sent_not_cancelled_by_foreground_switch(monkeypatch):
     fake_time = _FakeTime()
     monkeypatch.setattr(engmod, "time", fake_time)
     _eng, at = _make_tp()
-    at._snapshot = _seq_snapshot([_snap(2, loaded=True, territory=132)])
+    at._snapshot = _seq_snapshot([
+        _snap(2, loaded=False, teleporting=True, territory=132),
+        _snap(12, loaded=True, territory=129),
+    ])
     taps = []
     at._tap = lambda hwnd, vk: taps.append(vk) or True
-    at._aborted = lambda: True
+    at._aborted = lambda: True  # 模拟确认后前台切到别的窗口
     ok, msg = at._wait_landing(123, ENTRY, "利姆萨·罗敏萨下层甲板",
                                allow_retry=True, start_map=2, start_territory=132)
+    assert ok is True
+    assert "自动传送完成" in msg
+    assert taps == []
+
+
+def test_wait_landing_does_not_touch_confirm_during_cast(monkeypatch):
+    # 已读图/进入传送流程后，即使超过宽限期也不应补按确认
+    fake_time = _FakeTime()
+    monkeypatch.setattr(engmod, "time", fake_time)
+    monkeypatch.setattr(engmod, "TELEPORT_LAND_TIMEOUT", 12.0)
+    monkeypatch.setattr(engmod, "TELEPORT_RETRY_GRACE", 2.0)
+    _eng, at = _make_tp()
+    at._snapshot = _seq_snapshot([_snap(2, loaded=False, teleporting=True, territory=132)])
+    taps = []
+    at._tap = lambda hwnd, vk: taps.append(vk) or True
+    ok, _msg = at._wait_landing(123, ENTRY, "利姆萨·罗敏萨下层甲板",
+                                allow_retry=True, start_map=2, start_territory=132)
     assert ok is False
-    assert "自动传送已取消" in msg and "前台" in msg
     assert taps == []
 
 
@@ -145,6 +162,7 @@ def test_wait_landing_no_retry_once_teleport_started(monkeypatch):
 
 
 def test_tap_timings_not_too_fast():
-    # 后台低帧率下需按住足够久，避免按键在两帧之间被吞（本次不稳定根因）
-    assert engmod.TELEPORT_NAV_HOLD >= 0.06
-    assert engmod.TELEPORT_NAV_GAP >= 0.04
+    # 后台低帧率下需按住足够久、抬起足够久，避免按键被吞/连按被合并
+    assert engmod.TELEPORT_NAV_HOLD >= 0.08
+    assert engmod.TELEPORT_NAV_GAP >= 0.06
+    assert engmod.TELEPORT_NAV_SETTLE >= 0.2
