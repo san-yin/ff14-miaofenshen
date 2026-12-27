@@ -5,7 +5,7 @@
 ## 30 秒定位
 - 项目目录：`B:\三音的奇思妙想\FF14双开同步`（Windows；Python 3.8+，运行期仅标准库：ctypes + tkinter + threading）。
 - 入口：`ffxiv_keysync.py` = 启动入口 + v2.6.1 兼容层；实现全部在 `keysync/` 包。
-- 稳定版在 `main`（当前已发布 v2.6.1）；加固候选在本地分支 `wip/v2.7.0-hardening`，验收前不并入 main。
+- 稳定版在 `main`（当前已发布 v2.6.1）；加固候选在 `wip/v2.7.0-hardening`，只读 AI 维护接口在其上的 `wip/v2.8.0-ai-api` 开发；验收前都不并入 main。
 
 ## 按任务查表（省 token：只读这一行需要的）
 | 我要改什么 | 先读 | 最小验证 |
@@ -17,6 +17,7 @@
 | 同步引擎 / 跟随 / 定点留守 / 自动校准 / 自动传送 | `keysync/engine.py`、`tests/test_teleport.py`、`维护说明.txt` 三、七 | `python -m pytest tests/test_teleport.py -q` |
 | 主界面 / 弹窗 / 共用组件 / 主题 token | `docs/UI设计规范.md`、`keysync/ui/{theme,widgets,dialogs,app}.py` | 无 UI 自动化测试；按规范做界面与缩放自检 |
 | 独立检测脚本 | `鼠标卡死检测.py`（`import ffxiv_keysync as ks`） | 24 个属性不得缺失；见下“兼容层不可删” |
+| AI 维护接口（本机只读 API） | `docs/AI维护接口.md`、`keysync/api.py`、`keysync/ui/app.py`（`--api` 接入）、`tests/test_api.py` | `python -m pytest tests/test_api.py -q` |
 | 打包 / 发布 | `狒狒猫分身.spec`、`README.md`、`维护说明.txt` 六 | 见下“验证与打包” |
 | 版本记录 / 设计取舍 | `docs/版本历史.md` 只查相关版本；Wiki 按需 | — |
 
@@ -26,13 +27,14 @@
 - **缩放状态唯一来源**：`_UI_SCALE`/`_DPI_SCALE` 只在 `keysync/common.py` 维护；别处一律走 `get_ui_scale()`/`get_dpi_scale()`/`set_scale_state()`。
 - **配置契约**：读取用 `load_config_with_issues()` → `(cfg, issues)`（缺失文件静默；损坏/坏字段只回退自身并给中文提示）；`load_config()` 是只返回 dict 的兼容包装。保存用 `save_config(cfg)` → `(ok, err)`，同目录临时文件 + `fsync` + `os.replace` 原子写入，失败保留旧文件并清理 `.tmp`；界面只提示一次，不刷屏。
 - **日志轮转**：仅在启动时检查，`keysync.log` / `keysync_diag.log` 超过 1.5MB 归档为 `.1`（覆盖旧档，只留一份）；运行中不轮转是已知取舍。改日志路径或启动顺序时别丢掉这两处调用。
+- **AI 维护接口**：默认关闭，仅 `--api` 启动；**只读**、只绑定 `127.0.0.1`、随机端口 + 每次启动随机令牌 + `Host` 头校验。不得把开始同步/发送按键/改配置/传送等写能力塞进 GET，也不得未经三音明确同意新增任何控制能力（控制类需另行设计显式开关与审计）。`keysync_api.json` 含令牌，绝不提交或外传。
 - **UI 规则**：改界面前必读 `docs/UI设计规范.md`；复用 token 与共用组件，不自造私有颜色/按钮风格；纯 UI 任务不改业务逻辑、内存读取、热键捕获、配置字段与回调语义；系统 DPI/环境无法实测时如实写“未实测”。
 - **测试安全**：不要拿真实 `keysync_config.json` 做测试（用 `tmp_path` + monkeypatch `app_dir`）；不触发真实游戏同步、自动传送、按键录制。
 - **文档纪律**：只写已落地且验证过的结论；同一事实只在权威处写全，其余链接；旧版本历史不回改；未发布的 v2.7.0 只存在于候选分支/备份，不要描述成已发布。未经三音明确要求不改 Wiki，不自动 commit/push。
 
 ## 验证与打包
 ```powershell
-python -m pytest -q        # 纯逻辑测试与兼容层契约，当前 58 项
+python -m pytest -q        # 纯逻辑测试、兼容层契约与接口测试，当前 67 项
 python -m compileall -q keysync ffxiv_keysync.py tests
 python -m pyflakes keysync tests
 ```
@@ -45,6 +47,7 @@ python -m pyflakes keysync tests
 
 ## 文档地图与 Wiki（按需查）
 - 用户向：`README.md`；维护入口：`维护说明.txt`；UI 唯一事实来源：`docs/UI设计规范.md`；完整版本史：`docs/版本历史.md`（最新在上，发布新版本时顶部追加）。
+- AI 维护接口（只读本机 HTTP，`--api` 开启）：`docs/AI维护接口.md`（开发中候选）。
 - 项目 Wiki：`B:\sanyin·wiki\知识页\项目\FF14双开同步\`，入口 `B:\sanyin·wiki\总目录.md`。涉及项目历史、设计取舍、版本记录时先读总目录中对应段落，再只读相关页；不要一次性加载整个知识库；不混入其他项目内容；知识库没有记载就说明后补库外知识。
 - 维护 Wiki 遵守 `B:\sanyin·wiki\知识库约定.md`：`原始资料\`（含 `原始资料\附件\`）只读，`我的笔记\` 永不写入/覆盖；未经明确要求不自动改 Wiki，也不自动 git commit/push。
 - 事实冲突以本地源码与权威文档为准，并向三音说明。

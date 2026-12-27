@@ -8,13 +8,16 @@ from tkinter import messagebox, ttk
 import os
 import queue
 import re
+import sys
 import time
 import tkinter as tk
+from datetime import datetime
 
 from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_MACRO_TIP_NEXT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_G, app_dir, detect_dpi, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, user32, vk_display_name
 from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profiles, sanitize_teleport_unlocked, sanitize_ui_scale, sanitize_whitelist, save_config
 from ..engine import SyncEngine
 from ..memory import AUTO_START_DELAY_MS
+from ..api import API_VERSION, LocalApiServer, filter_events
 from .dialogs import KeySettingsDialog, TeleportSettingsDialog
 from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FOLLOW, UI_FOLLOW_BORDER, UI_FOLLOW_DARK, UI_FOLLOW_SOFT, UI_FOLLOW_SOFT_HOVER, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_CARD_TITLE, UI_FONT_MONO_SMALL, UI_FONT_SMALL, UI_FONT_TITLE, UI_INPUT_BG, UI_LOG_BG, UI_LOG_COUNT, UI_LOG_OK, UI_LOG_TEXT, UI_LOG_TS, UI_LOG_WARN, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_SURFACE_PRESSED, UI_TEXT, UI_TIP_BG, UI_TIP_BORDER, UI_WARN
 from .widgets import Card, Pill, ScrollFrame, Toggle, bind_accordion_header, bind_wraplength, copy_follow_macro, make_dialog_header, make_flat_button, make_focusable, populate_guide_text, set_pill, setup_ttk_styles
@@ -23,7 +26,9 @@ from .widgets import Card, Pill, ScrollFrame, Toggle, bind_accordion_header, bin
 _log_fp = None
 _mutex_handle = None
 class App:
-    def __init__(self):
+    def __init__(self, api=False):
+        self._api_enabled = bool(api)
+        self._api_server = None
         self.root = tk.Tk()
         # 创建后立即隐藏，确保构建界面与布局适配过程完全不可见
         self.root.withdraw()
@@ -137,6 +142,7 @@ class App:
         self._pill_warn_until = 0.0
         self._pill_sig = None
         self._log_records = []
+        self._log_seq = 0
         self._last_log_norm = None
         self._last_log_ts = 0.0
         self._log_collapsed = True
@@ -1521,9 +1527,10 @@ class App:
                     if rec["level"] == "warn" and not rec.get("resolved") and now - rec.get("ts", now) <= 5.0:
                         rec["resolved"] = True
                         break
+            self._log_seq += 1
             self._log_records.append({
                 "t": stamp, "ts": now, "text": text, "level": level,
-                "count": 1, "resolved": False,
+                "count": 1, "resolved": False, "seq": self._log_seq,
             })
             if len(self._log_records) > 300:
                 self._log_records.pop(0)
@@ -1725,6 +1732,8 @@ class App:
             self.root.after(80, self._fit_window_height)
         except Exception:
             pass
+        # 只读 AI 维护接口：仅在 `--api` 启动时开启；先于自动同步启动，便于外部观察启动状态
+        self._start_api_if_needed()
         # 启动时自动开始同步：默认关闭；只有用户在“同步选项”中主动开启才生效，并等待窗口稳定后再开始
         if self.auto_start_sync:
             self._schedule_auto_start()
@@ -1760,6 +1769,100 @@ class App:
                          % (AUTO_START_DELAY_MS // 1000, len(targets)))
         self.engine.set_enabled(True)
         self._update_toggle_ui()
+
+    # ---------- 只读 AI 维护接口（--api） ----------
+    def _start_api_if_needed(self):
+        """按 --api 启动只读本机接口；失败只写日志，不影响主程序功能。"""
+        if not getattr(self, "_api_enabled", False) or getattr(self, "_api_server", None) is not None:
+            return
+        try:
+            info_path = os.path.join(app_dir(), "keysync_api.json")
+            server = LocalApiServer(
+                self._api_status, self._api_events, info_path,
+                app_name=APP_NAME, app_version=APP_VERSION)
+            server.start()
+            self._api_server = server
+            self._append_log("AI 维护接口已开启（只读、仅本机）：%s/ （端口与令牌见 %s）" % (
+                server.base_url, info_path))
+        except Exception as e:
+            self._api_server = None
+            self._append_log("AI 维护接口启动失败：%s: %s" % (type(e).__name__, e))
+
+    def _stop_api_if_needed(self):
+        server = getattr(self, "_api_server", None)
+        if server is None:
+            return
+        try:
+            server.stop()
+        except Exception:
+            pass
+        self._api_server = None
+
+    def _api_status(self):
+        """供接口线程调用的只读状态快照：只访问普通字段与 engine 锁内字段，不碰 Tk 对象。"""
+        eng = self.engine
+        with eng.lock:
+            enabled = bool(eng.enabled)
+            follow_mode = bool(eng.follow_mode)
+            parked_count = len(getattr(eng, "parked", ()) or ())
+            targets = [int(h) for h in list(eng.targets)]
+            sync_side = bool(getattr(eng, "sync_side", False))
+            sync_mouse = bool(getattr(eng, "sync_mouse", False))
+            calib_enabled = bool(getattr(eng, "calib_enabled", False))
+            calib_strategy = str(getattr(eng, "calib_strategy", "") or "")
+            calib_deviation = getattr(eng, "calib_deviation", None)
+            calibrating = len(getattr(eng, "calibrating", ()) or ())
+            calib_status = str(getattr(eng, "calib_status", "") or "")
+            tp_enabled = bool(getattr(eng, "auto_teleport_enabled", False))
+            tp_status = str(getattr(eng, "teleport_status", "") or "")
+        all_windows = []
+        try:
+            for hwnd, pid, title in enumerate_ffxiv_windows():
+                all_windows.append({"hwnd": int(hwnd), "pid": int(pid), "title": title})
+        except Exception:
+            pass
+        by_hwnd = {w["hwnd"]: w for w in all_windows}
+        try:
+            fg = int(user32.GetForegroundWindow())
+        except Exception:
+            fg = 0
+        selected = []
+        for h in targets:
+            info = by_hwnd.get(h, {"hwnd": h, "pid": None, "title": ""})
+            item = dict(info)
+            item["foreground"] = (h == fg)
+            selected.append(item)
+        records = list(self._log_records)
+        last_record = records[-1] if records else {}
+        return {
+            "ok": True,
+            "api_version": API_VERSION,
+            "read_only": True,
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "pid": os.getpid(),
+            "app": {"name": APP_NAME, "version": APP_VERSION, "admin": bool(is_admin())},
+            "sync": {
+                "enabled": enabled, "side_sync": sync_side, "mouse_sync": sync_mouse,
+                "follow_mode": follow_mode, "park_active": parked_count > 0, "parked_count": parked_count,
+            },
+            "hooks": {"ok": not bool(getattr(self, "_hook_failed", False))},
+            "targets": {"selected": selected, "windows": all_windows, "foreground_hwnd": fg},
+            "calibration": {
+                "enabled": calib_enabled, "strategy": calib_strategy, "deviation": calib_deviation,
+                "calibrating_count": calibrating, "status": calib_status,
+            },
+            "auto_teleport": {"enabled": tp_enabled, "status": tp_status},
+            "events": {
+                "last_seq": int(self._log_seq), "retained": len(records),
+                "oldest_seq": records[0].get("seq") if records else None,
+                "last_text": last_record.get("text", ""),
+            },
+        }
+
+    def _api_events(self, since, limit):
+        result = filter_events(list(self._log_records), self._log_seq, since, limit)
+        result["pid"] = os.getpid()
+        return result
 
     def _poll_events(self):
         try:
@@ -1994,6 +2097,7 @@ class App:
 
     # ---------- 退出 ----------
     def _on_close(self):
+        self._stop_api_if_needed()
         try:
             if self.key_dialog is not None:
                 self.key_dialog._on_cancel()
@@ -2029,5 +2133,5 @@ def main():
         except Exception:
             pass
         return
-    app = App()
+    app = App(api=("--api" in sys.argv[1:]))
     app.root.mainloop()

@@ -164,6 +164,14 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin --nou
   --name "狒狒猫分身" --distpath dist --workpath build --specpath . ffxiv_keysync.py
 ```
 
+### AI 维护接口（开发中·只读）
+
+带 `--api` 启动后，程序只在 `127.0.0.1` 的随机端口提供**只读** HTTP 接口（状态/事件流），默认关闭，不改变同步行为；令牌与端口写入程序目录的 `keysync_api.json`（密钥文件，勿提交或分享）。接口、鉴权与安全边界见 [docs/AI维护接口.md](docs/AI维护接口.md)。
+
+```powershell
+python ffxiv_keysync.py --api
+```
+
 更详细的原理、配置字段、验收清单与常见问题见 [维护说明.txt](维护说明.txt)；界面设计规范见 [docs/UI设计规范.md](docs/UI设计规范.md)，完整版本记录见 [docs/版本历史.md](docs/版本历史.md)。
 
 ## 项目结构
@@ -172,6 +180,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin --nou
 ffxiv_keysync.py       启动入口与兼容层（鼠标卡死检测.py 仍按此导入）
 keysync/               核心包：common（平台基础）/ config（配置与传送解析）/ inject（注入）
                        / memory（只读内存）/ engine（同步引擎、自动校准、自动传送）/ ui（界面）
+                       / api（只读本机 AI 维护接口，仅 --api 开启）
 tests/                 pytest 自动化用例（配置迁移、传送解析、看门狗判定、sanitize、日志轮转等）
 pytest.ini             pytest 配置
 requirements-dev.txt   开发/测试/打包依赖（pytest / pyflakes / PyInstaller，非运行依赖）
@@ -181,6 +190,7 @@ icon-final/            图标资源（ff14_keysync.ico 与多尺寸 PNG，含主
 启动.cmd               以管理员身份启动的辅助脚本
 维护说明.txt            维护入口：功能概述、软件原理、打包发布、测试验收、FAQ、文档约定
 docs/UI设计规范.md       UI 设计系统：token、共用组件、版面高度、状态与文案规范
+docs/AI维护接口.md      本机只读 AI 维护接口（--api）：启动、鉴权、接口、安全边界
 docs/版本历史.md         完整版本历史（v1.0.0 → v2.7.0，最新在上）
 AGENTS.md               AI 维护导航：按任务查表、硬约束、验证命令、文档与 Wiki 入口（AI 先读这里）
 LICENSE                MIT License
