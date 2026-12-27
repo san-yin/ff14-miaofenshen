@@ -39,6 +39,18 @@ SIG_TELEPO = "48 8D 0D ?? ?? ?? ?? 48 8B 12"
 OFF_TELEPO_TELEPORT_LIST = 0x10       # StdVector<TeleportInfo>：begin/end/capacity 三个指针
 OFF_TELEPO_ACTIVE_REQUEST = 0x51      # bool：是否有正在进行的传送请求/读图
 TELEPORT_INFO_SIZE = 0x20
+# Client::Game::HousingManager（FFXIVClientStructs）：静态指针 + 当前室外/室内住宅区域 + 名下房屋槽位
+SIG_HOUSING_MANAGER = "48 89 1D ?? ?? ?? ?? EB 07"
+OFF_HOUSING_MANAGER_CURRENT = 0x00
+OFF_HOUSING_MANAGER_OUTDOOR = 0x08
+OFF_HOUSING_MANAGER_INDOOR = 0x10
+OFF_HOUSING_HOUSE_ID = 0x125D0          # OutdoorTerritory / IndoorTerritory 的 HouseId 偏移
+OFF_HOUSING_OUTDOOR_HOUSE_UNIT = 0x125D8  # OutdoorTerritory.HouseUnit（站在空地为 0xFF）
+OWNED_HOUSING_HOUSEID_OFFSET = 0xB8     # 相对 HousingManager 静态指针槽地址的 5 个房屋槽位 HouseId
+OWNED_HOUSING_SLOT_STRIDE = 0x18
+OWNED_HOUSING_SLOT_KEYS = (
+    ("personal", 0), ("apartment", 1), ("fc", 2), ("shared1", 3), ("shared2", 4),
+)
 # Framework -> UIModule -> RaptureAtkModule -> AgentModule -> AgentTeleport（AgentId.Teleport = 52）
 SIG_FRAMEWORK = "48 8B 1D ?? ?? ?? ?? 8B 7C 24"
 OFF_FRAMEWORK_UIMODULE = 0x2B68
@@ -50,6 +62,24 @@ OFF_AGENT_TELEPORT_CONTEXT = 0x58
 OFF_AGENT_TELEPORT_PENDING = 0x5C
 OFF_AGENT_TELEPORT_COUNT = 0x60
 OFF_AGENT_TELEPORT_LIST = 0x68
+# 传送菜单窗口（AddonTeleport / AtkComponentTreeList）只读校验（国服当前版本实测布局）
+OFF_RAPTURE_ATK_UNIT_MANAGER = 0x13460
+OFF_ATK_UNIT_MANAGER_ALL_LOADED = 0x6900
+ATK_UNIT_LIST_HEADER = 0x8
+ATK_UNIT_LIST_MAX = 256
+OFF_ATK_UNIT_NAME = 0x8
+OFF_ATK_UNIT_FLAGS = 0x198
+ATK_UNIT_VISIBILITY_SHIFT = 20
+ATK_UNIT_VISIBILITY_MASK = 0xF
+ATK_UNIT_VISIBLE_BIT = 0x1
+ADDON_TELEPORT_NAME = "Teleport"
+OFF_ADDON_TELEPORT_TREE_LIST = 0x378
+OFF_ATK_TREE_LIST_LENGTH = 0x120
+OFF_ATK_TREE_LIST_SELECTED_A = 0x13C
+OFF_ATK_TREE_LIST_SELECTED_B = 0x140
+OFF_ATK_TREE_LIST_ITEMS = 0x1B0
+ATK_TREE_ITEM_HEADER_MASK = 0x06      # Group | SectionHeader，均不是可选传送目的地
+ATK_TREE_ITEM_READ_OFFSET = 0x43      # 从 type 开始读 3 字节（type/depth/hidden）
 # Character + 0x1A0 处是 CharacterData：Health +0x0C / MaxHealth +0x10 / Flags +0x34（bit1 = InCombat）
 OFF_CHARACTER_HP = 0x1AC
 OFF_CHARACTER_MAX_HP = 0x1B0
@@ -75,6 +105,7 @@ VK_RIGHT = 0x27
 CALIB_BLOCKED_VKS = frozenset((VK_W, 0x41, 0x53, 0x44, VK_LEFT, VK_RIGHT, 0x26, 0x28))
 
 CALIB_TICK = 0.05          # 校准轮询周期（秒）
+CALIB_STUCK_COOLDOWN = 10.0  # 被地形挡住/长时间无法靠近时的暂停时长（秒）；留出房区选列表/传送时间
 CALIB_STOP_DIST = 0.9      # 到位判定（码）
 CALIB_TURN_START = 0.16    # 开始转向的朝向误差（弧度，约 9°）
 CALIB_TURN_STOP = 0.07     # 停止转向的误差（弧度，约 4°，滞回避免抖动）
@@ -95,6 +126,89 @@ def _wrap_pi(a):
     while a < -math.pi:
         a += 2 * math.pi
     return a
+
+
+def decode_house_id(raw8):
+    """解码 8 字节 HouseId（TeleportInfo.HouseId / IndoorTerritory.HouseId）：
+    byte0=HouseUnit(plot0 或公寓标记)、uint16@2=Data2(低6位 ward0/高位 room)、uint16@4=Territory、uint16@6=World。"""
+    if not raw8 or len(raw8) < 8:
+        return None
+    unit = raw8[0]
+    data2 = struct.unpack_from("<H", raw8, 2)[0]
+    terr = struct.unpack_from("<H", raw8, 4)[0]
+    world = struct.unpack_from("<H", raw8, 6)[0]
+    if not (0 < terr < 60000):
+        return None
+    ward0 = data2 & 0x3F
+    if ward0 >= 30:
+        return None
+    apt = bool(unit & 0x80)
+    if apt:
+        return {"territory": terr, "ward": ward0 + 1, "plot": 0, "apartment": True,
+                "room": data2 >> 6, "world": world, "house_key": None}
+    plot0 = unit & 0x7F
+    if plot0 >= 60:
+        return None
+    ward = ward0 + 1
+    plot = plot0 + 1
+    return {"territory": terr, "ward": ward, "plot": plot, "apartment": False,
+            "room": 0, "world": world, "house_key": (terr, ward, plot)}
+
+
+def decode_housing_record(raw16, indoor):
+    """解析 OutdoorTerritory / IndoorTerritory 偏移 0x125D0 起 16 字节：
+    室外 HouseId 取 ward，HouseUnit(+0x125D8) 取 plot；室内 HouseId.Unit 取 plot。
+    区/号 0-based → 返回 1-based；空地(0xFF)或无效返回 plot=0、house_key=None。"""
+    if not raw16 or len(raw16) < 16:
+        return None
+    unit = raw16[0]
+    data2 = struct.unpack_from("<H", raw16, 2)[0]
+    terr = struct.unpack_from("<H", raw16, 4)[0]
+    world = struct.unpack_from("<H", raw16, 6)[0]
+    if not (0 < terr < 60000):
+        return None
+    ward0 = data2 & 0x3F
+    apt = bool(unit & 0x80) if indoor else False
+    if indoor:
+        plot0 = unit & 0x7F
+        plot_valid = (not apt) and plot0 < 60 and ward0 < 30
+    else:
+        house_unit = raw16[8]
+        plot0 = house_unit & 0x7F
+        plot_valid = (house_unit != 0xFF) and plot0 < 60 and ward0 < 30
+    ward = ward0 + 1 if ward0 < 30 else 0
+    plot = plot0 + 1 if plot_valid else 0
+    return {
+        "in_housing": True, "indoor": bool(indoor), "territory": terr,
+        "ward": ward, "plot": plot, "apartment": apt,
+        "room": (data2 >> 6) if apt else 0, "world": world,
+        "house_key": (terr, ward, plot) if (ward and plot) else None,
+    }
+
+
+def resolve_tree_selection(raw_a, raw_b):
+    """校验 AtkComponentTreeList 的两个选中项字段：仅当两者一致且非负时才可信。"""
+    try:
+        if raw_a is None or raw_b is None:
+            return None
+        a, b = int(raw_a), int(raw_b)
+        if a >= 0 and a == b:
+            return a
+    except Exception:
+        pass
+    return None
+
+
+def tree_items_to_destination(layout, tree_index):
+    """把 TreeList 项序号（含分组标题）换算为真实传送目的地 0-based 索引；无效项返回 None。"""
+    try:
+        if tree_index is None or tree_index < 0 or tree_index >= len(layout):
+            return None
+        if not layout[tree_index]:
+            return None
+        return sum(1 for selectable in layout[:tree_index] if selectable)
+    except Exception:
+        return None
 
 
 def _compile_sig(sig):
@@ -132,6 +246,11 @@ class FF14Memory:
         self.ui_state = 0
         self.telepo = 0
         self.agent_teleport = 0
+        self.framework_static = 0
+        self.housing_static = 0
+        self.housing_manager_ptr = 0
+        self.teleport_addon = 0
+        self._tree_layout_cache = None
         self._ready = False
 
     def close(self):
@@ -203,6 +322,11 @@ class FF14Memory:
             self.ui_state = cached["ui_state"]
             self.telepo = cached["telepo"]
             self.agent_teleport = cached["agent_teleport"]
+            self.framework_static = cached.get("framework_static", 0)
+            self.housing_static = cached.get("housing_static", 0)
+            self.housing_manager_ptr = cached.get("housing_manager_ptr", 0)
+            if not self.housing_static:
+                self._prepare_housing()
             # 轻量校验读取，确认缓存地址仍可读且地图 ID 合理；失败则重新解析
             try:
                 territory = self.u32(self.game_main + OFF_GAME_MAIN_TERRITORY)
@@ -226,8 +350,10 @@ class FF14Memory:
         except Exception:
             self.telepo = 0
         self.agent_teleport = 0
+        self.framework_static = 0
         try:
             _hf, fw_addr = self.resolve(SIG_FRAMEWORK, 0)
+            self.framework_static = fw_addr
             fw = self.ptr(fw_addr)
             ui_mod = self.ptr(fw + OFF_FRAMEWORK_UIMODULE) if fw else 0
             if ui_mod:
@@ -237,6 +363,10 @@ class FF14Memory:
                     self.agent_teleport = ap
         except Exception:
             self.agent_teleport = 0
+            self.framework_static = 0
+        self.teleport_addon = 0
+        self._tree_layout_cache = None
+        self._prepare_housing()
         territory = self.u32(self.game_main + OFF_GAME_MAIN_TERRITORY)
         if not (0 < territory < 100000):
             raise RuntimeError("地图 ID 校验失败（读到 %d）" % territory)
@@ -251,7 +381,22 @@ class FF14Memory:
                     "ui_state": self.ui_state,
                     "telepo": self.telepo,
                     "agent_teleport": self.agent_teleport,
+                    "framework_static": self.framework_static,
+                    "housing_static": self.housing_static,
+                    "housing_manager_ptr": self.housing_manager_ptr,
                 }
+
+    def _prepare_housing(self):
+        """解析 HousingManager 静态指针（版本更新后特征码失效时静默置空，不影响其他功能）。"""
+        self.housing_static = 0
+        self.housing_manager_ptr = 0
+        try:
+            _hit, static_addr = self.resolve(SIG_HOUSING_MANAGER, 0)
+            self.housing_static = static_addr
+            self.housing_manager_ptr = self.ptr(static_addr)
+        except Exception:
+            self.housing_static = 0
+            self.housing_manager_ptr = 0
 
     def unlocked_aetheryte_ids(self):
         """只读读取 UIState 以太之光解锁位图，返回已置位的 Aetheryte 行号集合；不可用时返回 None。"""
@@ -269,15 +414,19 @@ class FF14Memory:
                 if raw[i >> 3] & (1 << (i & 7))}
 
     def teleport_active(self):
-        """Telepo.ActiveTeleportRequest：传送确认后/读图中为 True；不可用返回 False。"""
+        """Telepo.ActiveTeleportRequest：传送确认后/读图中为 True，未在传送为 False；
+        指针缺失或读取失败返回 None（未知，调用方必须保守处理，不得当作“未开始”补按）。"""
         if not self._ready:
-            self.prepare()
+            try:
+                self.prepare()
+            except Exception:
+                return None
         if not self.telepo:
-            return False
+            return None
         try:
             return bool(self.read(self.telepo + OFF_TELEPO_ACTIVE_REQUEST, 1)[0])
-        except OSError:
-            return False
+        except Exception:
+            return None
 
     def agent_teleport_state(self):
         """读取 AgentTeleport 状态（菜单是否打开、条目数、待确认目的地）；不可用返回 None。"""
@@ -321,6 +470,7 @@ class FF14Memory:
                 aid, gil, terr = struct.unpack_from("<IIH", rec, 0)
                 estate = struct.unpack_from("<I", rec, 0x0C)[0]
                 ward, plot, sub = struct.unpack_from("<BBB", rec, 0x18)
+                house_id = decode_house_id(rec[0x10:0x18])
                 entries.append({
                     "index": i,
                     "aetheryte_id": aid,
@@ -330,10 +480,201 @@ class FF14Memory:
                     "ward": ward,
                     "plot": plot,
                     "sub_index": sub,
+                    "house_id": house_id,
+                    "house_key": house_id.get("house_key") if house_id else None,
                 })
             return entries
         except Exception:
             return None
+
+    # ---------- 传送窗口（AddonManager / AddonTeleport / AtkComponentTreeList）只读校验 ----------
+    def _loaded_addon_ptrs(self):
+        if not self.framework_static:
+            _h, self.framework_static = self.resolve(SIG_FRAMEWORK, 0)
+        fw = self.ptr(self.framework_static)
+        if not fw:
+            return []
+        ui_mod = self.ptr(fw + OFF_FRAMEWORK_UIMODULE)
+        if not ui_mod:
+            return []
+        all_list = (ui_mod + OFF_UIMODULE_RAPTURE_ATK + OFF_RAPTURE_ATK_UNIT_MANAGER
+                    + OFF_ATK_UNIT_MANAGER_ALL_LOADED)
+        raw = self.read(all_list, ATK_UNIT_LIST_HEADER + ATK_UNIT_LIST_MAX * 8)
+        out = []
+        for i in range(ATK_UNIT_LIST_MAX):
+            ptr = struct.unpack_from("<Q", raw, ATK_UNIT_LIST_HEADER + i * 8)[0]
+            if ptr:
+                out.append(ptr)
+        return out
+
+    def _addon_name(self, ptr):
+        try:
+            raw = self.read(ptr + OFF_ATK_UNIT_NAME, 32)
+            return raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    def _find_teleport_addon(self):
+        ptrs = self._loaded_addon_ptrs()
+        if self.teleport_addon and self.teleport_addon in ptrs:
+            return self.teleport_addon
+        self.teleport_addon = 0
+        for ptr in ptrs:
+            if self._addon_name(ptr) == ADDON_TELEPORT_NAME:
+                self.teleport_addon = ptr
+                return ptr
+        return 0
+
+    def _tree_layout(self, tree, begin, end):
+        cache = self._tree_layout_cache
+        if cache and cache[0] == tree and cache[1] == begin and cache[2] == end:
+            return cache[3]
+        count = (end - begin) // 8
+        ptrs = struct.unpack("<%dQ" % count, self.read(begin, count * 8))
+        layout = []
+        for ptr in ptrs:
+            if not ptr:
+                layout.append(False)
+                continue
+            try:
+                raw = self.read(ptr + ATK_TREE_ITEM_READ_OFFSET, 3)
+            except OSError:
+                layout.append(False)
+                continue
+            item_type, hidden = raw[0], raw[2]
+            selectable = (not (item_type & ATK_TREE_ITEM_HEADER_MASK)) and (not hidden)
+            layout.append(selectable)
+        self._tree_layout_cache = (tree, begin, end, tuple(layout))
+        return self._tree_layout_cache[3]
+
+    def teleport_menu_state(self):
+        """只读读取传送窗口状态与当前选中目的地索引（0-based，与 TeleportList 一致）。
+        读不到/字段冲突时返回 available=False 或 selected_index=None，调用方必须 fail-closed。"""
+        if not self._ready:
+            try:
+                self.prepare()
+            except Exception:
+                return {"available": False, "menu_open": None, "selected_index": None,
+                        "selected_tree_index": None, "list_length": 0,
+                        "reason": "FF14 内存未就绪"}
+        try:
+            addon = self._find_teleport_addon()
+        except Exception as e:
+            return {"available": False, "menu_open": None, "selected_index": None,
+                    "selected_tree_index": None, "list_length": 0,
+                    "reason": "无法读取 AddonManager：%s" % e}
+        if not addon:
+            return {"available": True, "menu_open": False, "selected_index": None,
+                    "selected_tree_index": None, "list_length": 0,
+                    "reason": "Teleport addon not loaded"}
+        try:
+            flags = self.u32(addon + OFF_ATK_UNIT_FLAGS)
+            vis = (flags >> ATK_UNIT_VISIBILITY_SHIFT) & ATK_UNIT_VISIBILITY_MASK
+            menu_open = bool(vis & ATK_UNIT_VISIBLE_BIT)
+            if not menu_open:
+                return {"available": True, "menu_open": False, "selected_index": None,
+                        "selected_tree_index": None, "list_length": 0,
+                        "reason": "Teleport addon hidden"}
+            tree = self.ptr(addon + OFF_ADDON_TELEPORT_TREE_LIST)
+            if not tree:
+                return {"available": True, "menu_open": True, "selected_index": None,
+                        "selected_tree_index": None, "list_length": 0,
+                        "reason": "Teleport tree list 未就绪"}
+            list_length = struct.unpack("<i", self.read(tree + OFF_ATK_TREE_LIST_LENGTH, 4))[0]
+            raw_sel = self.read(tree + OFF_ATK_TREE_LIST_SELECTED_A, 8)
+            sel_a, sel_b = struct.unpack("<2i", raw_sel)
+            sel_tree = resolve_tree_selection(sel_a, sel_b)
+            begin, end, _cap = struct.unpack(
+                "<QQQ", self.read(tree + OFF_ATK_TREE_LIST_ITEMS, 24))
+            layout = ()
+            if begin and end >= begin and (end - begin) % 8 == 0:
+                count = (end - begin) // 8
+                if 0 < count <= 1024:
+                    layout = self._tree_layout(tree, begin, end)
+            selected_index = tree_items_to_destination(layout, sel_tree)
+            reason = ""
+            if sel_tree is None:
+                reason = "当前选中行字段未就绪或冲突（%d/%d）" % (sel_a, sel_b)
+            elif selected_index is None:
+                reason = "当前选中行不是可传送目的地或列表布局无效"
+            return {"available": True, "menu_open": True, "selected_index": selected_index,
+                    "selected_tree_index": sel_tree, "list_length": int(list_length),
+                    "reason": reason}
+        except Exception as e:
+            return {"available": False, "menu_open": None, "selected_index": None,
+                    "selected_tree_index": None, "list_length": 0,
+                    "reason": "读取 Teleport 窗口失败：%s" % e}
+
+    # ---------- 住宅区/房屋门牌（只读 HousingManager，室外/室内通用） ----------
+    def housing_lookup(self):
+        """三态住宅探测：返回 (status, state)：
+        - ("ok", {...})：在住宅区且成功读到区/号（空地为 plot=0/house_key=None）
+        - ("outside", None)：明确不在住宅区
+        - ("unavailable", None)：HousingManager 指针缺失或读取失败（未知，调用方必须 fail-closed）。"""
+        if not self._ready:
+            try:
+                self.prepare()
+            except Exception:
+                return "unavailable", None
+        if not self.housing_manager_ptr:
+            return "unavailable", None
+        try:
+            mgr = self.read(self.housing_manager_ptr, 0x18)
+            cur, outdoor, indoor = struct.unpack_from("<QQQ", mgr, 0)
+            if not cur:
+                return "outside", None
+            if indoor and cur == indoor:
+                raw = self.read(indoor + OFF_HOUSING_HOUSE_ID, 16)
+                indoor_flag = True
+            elif outdoor and cur == outdoor:
+                raw = self.read(outdoor + OFF_HOUSING_HOUSE_ID, 16)
+                indoor_flag = False
+            else:
+                return "unavailable", None
+            st = decode_housing_record(raw, indoor_flag)
+            if st is None:
+                return "unavailable", None
+            return "ok", st
+        except Exception:
+            return "unavailable", None
+
+    def housing_state(self):
+        """兼容接口：仅在住宅区且读取成功时返回状态，否则 None（需要区分失败时用 housing_lookup）。"""
+        status, st = self.housing_lookup()
+        return st if status == "ok" else None
+
+    def owned_housing_entries(self):
+        """只读返回本角色名下/共享房屋槽位（个人/公寓/部队/共享1/共享2）的精确 HouseId。"""
+        if not self._ready:
+            self.prepare()
+        if not self.housing_static:
+            return {}
+        out = {}
+        try:
+            base = self.housing_static + OWNED_HOUSING_HOUSEID_OFFSET
+            for slot, slot_idx in OWNED_HOUSING_SLOT_KEYS:
+                raw = self.read(base + slot_idx * OWNED_HOUSING_SLOT_STRIDE, 8)
+                if raw == b"\xff" * 8:
+                    continue
+                unit = raw[0]
+                data2 = struct.unpack_from("<H", raw, 2)[0]
+                terr = struct.unpack_from("<H", raw, 4)[0]
+                if not (0 < terr < 60000):
+                    continue
+                ward0 = data2 & 0x3F
+                if ward0 >= 30:
+                    continue
+                apt = bool(unit & 0x80) or slot == "apartment"
+                if apt:
+                    out[slot] = {"territory": terr, "ward": ward0 + 1, "plot": 0, "apartment": True}
+                    continue
+                plot0 = unit & 0x7F
+                if plot0 >= 60:
+                    continue
+                out[slot] = {"territory": terr, "ward": ward0 + 1, "plot": plot0 + 1, "apartment": False}
+        except Exception:
+            return {}
+        return out
 
     # ---------- 快照 ----------
     def snapshot(self):
@@ -397,10 +738,13 @@ TELEPORT_STABLE = 1.5            # 跨图状态持续多久才触发（秒）
 TELEPORT_FAIL_COOLDOWN = 30.0    # 传送失败后的冷却（秒），避免重复打开菜单
 TELEPORT_OPEN_WAIT = 0.8         # 无法读取 AgentTeleport 时，打开传送菜单后的固定等待（秒）
 TELEPORT_CLOSE_WAIT = 0.5        # 无法读取 AgentTeleport 时，ESC 关闭传送菜单后的固定等待（秒）
-TELEPORT_MENU_TIMEOUT = 1.8      # 有 AgentTeleport 状态时，等待菜单打开/关闭的上限（秒）
+TELEPORT_MENU_TIMEOUT = 1.8      # 等待 AddonTeleport 菜单打开/关闭的上限（秒）
+TELEPORT_SELECTION_TIMEOUT = 0.6  # 每次导航/重开后等待 TreeList 选中行校验的上限（秒）
+TELEPORT_NAV_RETRIES = 2          # 下移后若确认选中行未变化，最多条件补按次数（每次补按后仍校验）
+TELEPORT_FLAG_STALE = 12.0        # Telepo.ActiveTeleportRequest 同图已加载持续超该值视为滞留标志，按就绪处理（秒）
 TELEPORT_NAV_SETTLE = 0.25       # 菜单重开后/最后一次下移后到确认前的稳定等待（秒）
-TELEPORT_NAV_HOLD = 0.09         # 导航键按下时长（秒）；后台低帧率下需跨过至少一帧，避免按键被吞
-TELEPORT_NAV_GAP = 0.07          # 导航键抬起后的间隔（秒）；需让低帧率游戏采样到抬起，避免连按被合并
+TELEPORT_NAV_HOLD = 0.09         # 导航键按下时长（秒）；传送期间全局暂停键鼠同步后提速验证（此前 240ms/步已通过两轮）
+TELEPORT_NAV_GAP = 0.07          # 导航键抬起后的间隔（秒）；按住+间隔合计约 160ms/步，若仍丢键再回调到 200~240ms
 TELEPORT_CONFIRM_WAIT = 1.0      # 第一次确认后观察是否开始传送的等待（秒）
 TELEPORT_RETRY_GRACE = 10.0      # 未观察到读图/地图变化时补按一次确认的等待（秒；确认后咏唱/传送约 7~8 秒才进入读图，不能过早补按）
 TELEPORT_CONFIRM_RETRIES = 1     # 确认后未开始传送时最多补按确认的次数

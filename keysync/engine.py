@@ -11,10 +11,36 @@ import time
 import traceback
 import ctypes.wintypes as wintypes
 
-from .common import APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, HC_ACTION, HOOKPROC, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2, MSLLHOOKSTRUCT, RAWINPUTDEVICE, RIDEV_INPUTSINK, RID_INPUT, VK_BACK, VK_DELETE, VK_ESCAPE, VK_F10, VK_F12, VK_F9, VK_G, VK_RCONTROL, VK_RMENU, VK_SPACE, WATCHDOG_MIN_RAW_NET, WATCHDOG_WINDOW_SEC, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WNDPROC, analyze_cursor_samples, clip_confined, cursor_showing, describe_hwnd, diag_log, enumerate_ffxiv_windows, format_binding, format_hotkey, get_clip_rect, get_fg_capture_hwnd, get_virtual_screen_rect, get_work_area, hotkey_mod_bit, kernel32, post_key_message, release_cursor_clip, release_window_mouse, user32, vk_display_name, window_pid, winmm
-from .config import AETHERITE_CATALOG, CALIB_DEFAULT_DEVIATION, _teleport_entry_matches_main, build_ground_macro_text, format_aetherite_entry, normalize_calib_strategy, resolve_teleport_target, resolve_teleport_target_from_teleport_list, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_whitelist
+from .common import APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, HC_ACTION, HOOKPROC, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2, MSLLHOOKSTRUCT, RAWINPUTDEVICE, RIDEV_INPUTSINK, RID_INPUT, VK_BACK, VK_DELETE, VK_ESCAPE, VK_F10, VK_F12, VK_F9, VK_G, VK_RCONTROL, VK_RMENU, VK_SPACE, WATCHDOG_MIN_RAW_NET, WATCHDOG_WINDOW_SEC, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WNDPROC, analyze_cursor_samples, clip_confined, cursor_showing, describe_hwnd, diag_log, enumerate_ffxiv_windows, format_binding, format_hotkey, force_foreground_window, get_clip_rect, get_fg_capture_hwnd, get_virtual_screen_rect, get_work_area, hotkey_mod_bit, kernel32, post_key_message, release_cursor_clip, release_window_mouse, user32, vk_display_name, window_pid, winmm
+from .config import CALIB_DEFAULT_DEVIATION, HOUSING_MAP_NAMES, HOUSING_TERRITORY_WARDS, _teleport_entry_matches_main, build_ground_macro_text, format_aetherite_entry, normalize_calib_strategy, resolve_fc_house_teleport, resolve_teleport_target_from_teleport_list, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_whitelist
 from .inject import InjectedClient, discover_dinput_vtables
-from .memory import CALIB_BLOCKED_VKS, CALIB_CONNECT_BACKOFF, CALIB_READ_BACKOFF, CALIB_STOP_DIST, CALIB_SWITCH_GRACE, CALIB_TICK, CALIB_TRAIL_GAP, CALIB_TRAIL_MAX_AGE, CALIB_TURN_PIVOT, CALIB_TURN_START, CALIB_TURN_STOP, CALIB_TURN_WALK_ON, FF14Memory, TELEPORT_CLOSE_WAIT, TELEPORT_CONFIRM_RETRIES, TELEPORT_CONFIRM_WAIT, TELEPORT_FAIL_COOLDOWN, TELEPORT_LAND_TIMEOUT, TELEPORT_NAV_DOWN_VK, TELEPORT_NAV_GAP, TELEPORT_NAV_HOLD, TELEPORT_NAV_OK_VK, TELEPORT_NAV_SETTLE, TELEPORT_OPEN_WAIT, TELEPORT_RETRY_GRACE, TELEPORT_STABLE, TELEPORT_TICK, VK_LEFT, VK_RIGHT, VK_W, _wrap_pi
+from .memory import CALIB_BLOCKED_VKS, CALIB_CONNECT_BACKOFF, CALIB_READ_BACKOFF, CALIB_STOP_DIST, CALIB_STUCK_COOLDOWN, CALIB_SWITCH_GRACE, CALIB_TICK, CALIB_TRAIL_GAP, CALIB_TRAIL_MAX_AGE, CALIB_TURN_PIVOT, CALIB_TURN_START, CALIB_TURN_STOP, CALIB_TURN_WALK_ON, FF14Memory, TELEPORT_CLOSE_WAIT, TELEPORT_CONFIRM_RETRIES, TELEPORT_CONFIRM_WAIT, TELEPORT_FAIL_COOLDOWN, TELEPORT_LAND_TIMEOUT, TELEPORT_MENU_TIMEOUT, TELEPORT_NAV_DOWN_VK, TELEPORT_NAV_GAP, TELEPORT_NAV_HOLD, TELEPORT_NAV_OK_VK, TELEPORT_NAV_RETRIES, TELEPORT_NAV_SETTLE, TELEPORT_OPEN_WAIT, TELEPORT_RETRY_GRACE, TELEPORT_SELECTION_TIMEOUT, TELEPORT_STABLE, TELEPORT_TICK, TELEPORT_FLAG_STALE, VK_LEFT, VK_RIGHT, VK_W, _wrap_pi
+from .telemetry import TeleportTelemetry
+
+# 房区同房屋判定：小号传送到部队房的默认落点站在地块外圈（HouseUnit=0xFF/plot=0，实测距大号门口约 10 码），
+# 与主号在同一区且水平距离该值内视为已在同一房屋附近（覆盖主号在领地内移动），避免落地后反复触发传送。
+HOUSING_SAME_HOUSE_DISTANCE = 35.0
+
+
+def housing_calibration_gate(main_hs_status, main_housing, target_hs_status, target_housing):
+    """房区自动校准准入：仅当主号与跟随者同住宅区、同小区且室内外状态一致时允许自动走位。
+    返回 (allowed, reason)。避免旧版跨小区/跨室内外按坐标硬走卡地形或干扰房区自动传送。"""
+    if main_hs_status != "ok" or target_hs_status != "ok":
+        return False, "住宅区信息不可用"
+    if not isinstance(main_housing, dict) or not isinstance(target_housing, dict):
+        return False, "住宅区信息不可用"
+    try:
+        mt = int(main_housing.get("territory") or 0)
+        tt = int(target_housing.get("territory") or 0)
+        mw = int(main_housing.get("ward") or 0)
+        tw = int(target_housing.get("ward") or 0)
+    except Exception:
+        return False, "住宅区信息异常"
+    if not mt or mt != tt or not mw or mw != tw:
+        return False, "不同住宅区/小区"
+    if bool(main_housing.get("indoor")) != bool(target_housing.get("indoor")):
+        return False, "室内外不同区域"
+    return True, ""
 
 
 # -------------------- 同步引擎 --------------------
@@ -113,6 +139,11 @@ class SyncEngine:
         self._mouse_callback = None
         self._sync_thread = None
         self._last_status_time = 0.0
+        self.ui_hwnd = 0  # 主程序窗口句柄（光标锁定应急恢复时用于强制切换前台）
+        self.watchdog_stats = {
+            "last_kind": "", "last_at": 0.0, "last_recovery_at": 0.0,
+            "auto_stopped_count": 0, "last_recovery": "",
+        }
 
     # ---------- 生命周期 ----------
     def start(self):
@@ -215,22 +246,30 @@ class SyncEngine:
                 pass
 
     def begin_teleport_hold(self, hwnd):
-        """自动传送开始：暂停向该跟随者转发键盘/侧键/鼠标，并释放已按住的键。"""
+        """自动传送开始：只隔离目标窗口 hwnd 的同步输入（键鼠/侧键/视角/校准），其他跟随窗口照常同步；
+        传送期间只有自动传送线程向目标窗口代发菜单/导航/确认键，end_teleport_hold 后恢复映射。"""
         with self.lock:
             if not user32.IsWindow(hwnd):
                 return False
             self._teleport_hold.add(hwnd)
             self.calibrating.discard(hwnd)
-            # 传送期间不沿用旧的右键拖动状态/原始事件，避免恢复同步后补发悬空位移
-            self._fg_rbutton_down = False
-            self._raw_events.clear()
-        self._release_target(hwnd, "自动传送暂停转发")
-        self._release_side_buttons(hwnd, "自动传送暂停转发")
+        # 立即让校准器释放目标窗口自行发送的移动/转向键，避免传送导航被后台走位打断
+        cal = self.calibrator
+        if cal is not None:
+            try:
+                cal.disengage_window(hwnd, "自动传送中")
+            except Exception:
+                pass
+        self._release_target(hwnd, "自动传送隔离目标窗口")
         return True
 
     def end_teleport_hold(self, hwnd):
         with self.lock:
+            was_held = hwnd in self._teleport_hold
             self._teleport_hold.discard(hwnd)
+        if was_held:
+            release_cursor_clip()  # 清理传送期间可能残留的系统光标裁剪
+            self.log("自动传送：已释放目标窗口隔离，恢复同步")
 
     def is_teleport_held(self, hwnd):
         with self.lock:
@@ -414,7 +453,8 @@ class SyncEngine:
         self.set_park(not bool(self.parked))
 
     def set_park(self, on):
-        """定点留守：冻结所有非前台跟随窗口（键鼠转发、侧键、鼠标视角、自动校准），主号照常操作。"""
+        """定点留守：只冻结所有非前台跟随窗口的移动键/方向键转发；技能、跳跃、修饰键、侧键、鼠标视角/滚轮与场地宏照常同步。
+        自动校准与自动传送仍暂停、跟随模式退出，主号照常操作。"""
         with self.lock:
             if on:
                 if not self.enabled:
@@ -463,12 +503,12 @@ class SyncEngine:
             self._release_side_buttons(None, "进入定点留守")
             release_cursor_clip()
             self.events.put(("park_mode", True))
-            self.log("定点留守已开启：已冻结 %d 个跟随窗口的键鼠转发与自动校准；主号照常操作，再按 %s 恢复同步" % (
+            self.log("定点留守已开启：已冻结 %d 个跟随窗口的移动键/方向键（技能、跳跃、侧键、鼠标视角/滚轮与场地宏照常同步），自动校准与自动传送暂停；主号照常操作，再按 %s 恢复完整移动同步" % (
                 count,
                 format_hotkey(self.park_hotkey_mods, self.park_hotkey_vk) if self.park_hotkey_vk else "定点留守键"))
         else:
             self.events.put(("park_mode", False))
-            self.log("定点留守已关闭：已恢复全部跟随窗口的同步与自动校准")
+            self.log("定点留守已关闭：已恢复全部跟随窗口的完整移动同步与自动校准")
 
     def trigger_follow_macro(self):
         """手动向当前跟随者重新发送一次跟随宏键（供主界面次级按钮调用）。"""
@@ -516,7 +556,7 @@ class SyncEngine:
             targets = [h for h in self.targets if user32.IsWindow(h)]
             slots = list(self.ground_macros)
             last_fg = self._last_ffxiv_fg
-            parked = set(self.parked)
+            teleport_held = set(self._teleport_hold)
         if not (0 <= slot_index < len(slots)) or not slots[slot_index].get("vk"):
             self.log("提示：场地技能宏槽位 %d 尚未设置键位" % (slot_index + 1))
             return
@@ -531,10 +571,10 @@ class SyncEngine:
         if main not in targets or not user32.IsWindow(main):
             self.log("提示：请先点击主号所在的 FF14 窗口，再触发场地技能宏")
             return
-        followers = [h for h in targets if h != main and h not in parked]
+        # 定点留守只冻结移动键，场地技能宏照常发给包括留守窗口在内的其他后台窗口；正在传送的目标窗口除外
+        followers = [h for h in targets if h != main and h not in teleport_held]
         if not followers:
-            self.log("提示：没有其他可接收场地技能宏的 FF14 窗口（定点留守中的窗口已冻结）"
-                     if parked else "提示：没有其他已勾选的 FF14 窗口可接收场地技能宏")
+            self.log("提示：没有其他已勾选的 FF14 窗口可接收场地技能宏")
             return
         self.log("已手动触发场地技能宏[槽位 %d %s]：向 %d 个后台窗口发送 %s（%s）" % (
             slot_index + 1, name, len(followers),
@@ -889,13 +929,15 @@ class SyncEngine:
         with self.lock:
             calibrating = set(self.calibrating)
             held = set(self._teleport_hold)
+        # 定点留守只冻结移动/转向键（自定义移动键 + 方向键）；其余操作照常同步给被留守窗口
+        park_blocked = parked if ((vk in move_keys) or (vk in (VK_LEFT, VK_RIGHT, 0x26, 0x28))) else set()
         if vk in CALIB_BLOCKED_VKS:
             dests = [h for h in targets if h != fg and h not in calibrating
-                     and h not in held and h not in parked and user32.IsWindow(h)]
+                     and h not in held and h not in park_blocked and user32.IsWindow(h)]
         else:
             # 技能、跳跃、疾跑、修饰键等在校准接管期间仍照常镜像给跟随者
             dests = [h for h in targets if h != fg and h not in held
-                     and h not in parked and user32.IsWindow(h)]
+                     and h not in park_blocked and user32.IsWindow(h)]
         if not dests:
             if ground_slot is not None:
                 name = ground_slot.get("label") or "未命名"
@@ -1078,7 +1120,7 @@ class SyncEngine:
             sync_side = self.sync_side
             follow_mode = self.follow_mode
             targets = list(self.targets)
-            held = set(self._teleport_hold) | set(self.parked)
+            held = set(self._teleport_hold)  # 只隔离被传送目标窗口；定点留守不冻结鼠标
         fg = user32.GetForegroundWindow()
         # 跟随模式只暂停键盘与鼠标侧键（避免打断 /follow），鼠标视角/滚轮由原生同步继续转发
         game_active = enabled and not follow_mode and fg in targets and len(targets) >= 2
@@ -1190,7 +1232,7 @@ class SyncEngine:
             # 跟随模式期间鼠标视角/滚轮同步保持开启（只暂停键盘与侧键转发）
             enabled = self.enabled and self.sync_mouse
             targets = list(self.targets)
-            held = set(self._teleport_hold) | set(self.parked)
+            held = set(self._teleport_hold)  # 只隔离被传送目标窗口；定点留守不冻结鼠标视角/滚轮
             if fg in targets:
                 self._last_ffxiv_fg = fg  # 记录最近前台的 FF14 窗口，供界面手动触发场地宏识别主号
             raws = list(self._raw_events)
@@ -1206,10 +1248,13 @@ class SyncEngine:
             self._fg_rbutton_down = False
             return
 
-        # 只为后台窗口注入（前台完全不注入，鼠标由外部 Raw Input 捕获）
+        # 只为后台窗口注入（前台完全不注入，鼠标由外部 Raw Input 捕获）。
+        # 自动传送隔离的目标窗口仍需保留注入客户端：它负责屏蔽后台游戏真实的
+        # DirectInput Acquire / ClipCursor / SetCapture，避免传送菜单打开时劫持系统光标；
+        # 隔离期间只把该窗口从鼠标事件 feed 列表排除（不喂任何镜头/滚轮/侧键）。
         desired = {}
         for h in targets:
-            if h != fg and h not in held and user32.IsWindow(h):
+            if h != fg and user32.IsWindow(h):
                 desired[h] = "feed"
 
         # 移除不再需要的客户端（被取消勾选、关闭或变成前台）
@@ -1253,12 +1298,22 @@ class SyncEngine:
                 self.log("鼠标视角同步注入失败（窗口 PID %d）：%s" % (window_pid(h), e))
 
         # 校准接管期间仍同步主号鼠标视角/滚轮与鼠标侧键（与方向键闭环同时工作，先实测是否冲突）
-        feeds = [c for c in self._clients.values() if c.role == "feed"]
+        for c in self._clients.values():
+            if c.hwnd not in held:
+                continue
+            # 被隔离窗口：不喂鼠标事件；若之前发过右键按下则先补抬起，清掉待发队列避免恢复后补发旧位移
+            if c.rbutton_sent:
+                self._release_client_rbutton(c)
+            c.queue.clear()
+            c.pending_dx = 0
+            c.pending_dy = 0
+        feeds = [c for c in self._clients.values()
+                 if c.role == "feed" and c.hwnd not in held]
         if raws:
             if feeds:
                 self._consume_raw(raws, feeds)
             else:
-                # 自动传送暂停转发期间不喂鼠标事件，也不保留旧的右键按住状态
+                # 没有可接收事件的后台窗口时清掉旧的右键按住状态
                 self._fg_rbutton_down = False
         # 把队列中的事件按游戏轮询节奏喂给后台
         for c in feeds:
@@ -1388,8 +1443,6 @@ class SyncEngine:
                     raw_dx = self._raw_dx
                     raw_dy = self._raw_dy
                     raw_rbutton = self._raw_rbutton_down
-                    teleport_hold = bool(self._teleport_hold)
-                    parked = bool(self.parked)
                 samples.append((now, pt.x, pt.y, raw_px, raw_dx, raw_dy))
                 while samples and now - samples[0][0] > WATCHDOG_WINDOW_SEC:
                     samples.popleft()
@@ -1443,9 +1496,9 @@ class SyncEngine:
                     lbutton_down = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
                 except Exception:
                     lbutton_down = False
-                if not self.enabled or rbutton_down or raw_rbutton or lbutton_down or teleport_hold or parked:
-                    # 右键拖动镜头时 Raw 位移累积但光标会被游戏固定；自动传送暂停键鼠期间也跳过看门狗，
-                    # 避免把正常镜头拖动误判成光标钉死/抖动并中止自动传送。
+                if not self.enabled or rbutton_down or raw_rbutton or lbutton_down:
+                    # 右键拖动镜头时 Raw 位移累积但光标会被游戏固定。
+                    # 自动传送隔离期间也要保持检测：若目标窗口 UI 仍导致光标被锁，可由看门狗兜底恢复。
                     samples.clear()
                     jitter_episode = False
                 elif len(samples) >= 8:
@@ -1460,8 +1513,11 @@ class SyncEngine:
                                 st["reversals"], st["span"], st["x"], st["y"],
                                 st.get("cursor_showing"), clip))
                             self._diag_dump("疑似%s" % label)
-                            self.log("异常检测：检测到%s，正在自动恢复（停止同步并还原后台进程；如仍无法移动鼠标请按 Ctrl+Alt+Del）" % label)
-                            self._recover_from_cursor_lock()
+                            with self.lock:
+                                self.watchdog_stats["last_kind"] = kind
+                                self.watchdog_stats["last_at"] = time.time()
+                            self.log("异常检测：检测到%s，正在停止同步并尝试释放鼠标…" % label)
+                            self._recover_from_cursor_lock(fg=user32.GetForegroundWindow())
                         elif not kind and (
                                 st["at_edge"] or st["raw_net"] < WATCHDOG_MIN_RAW_NET * 0.5
                                 or st["net"] > 12):
@@ -1469,19 +1525,52 @@ class SyncEngine:
             except Exception as e:
                 diag_log("看门狗异常：%s" % e)
 
-    def _recover_from_cursor_lock(self):
-        """看门狗确认光标被锁定/抖动时自动恢复：停止同步、还原后台注入并尝试让外部窗口释放鼠标。"""
+    def _recover_from_cursor_lock(self, fg=None):
+        """看门狗确认光标被锁定/抖动时自动恢复：
+        停止同步并还原注入 → 给所有目标（含前台）发释放鼠标消息 → 强制切回本程序窗口让前台游戏失焦释放
+        （切回失败时最小化前台游戏窗口兜底），避免出现“看门狗停了同步但光标仍被独占，必须手动切窗才脱身”。"""
         try:
             with self.lock:
                 targets = list(self.targets)
+                ui_hwnd = int(getattr(self, "ui_hwnd", 0) or 0)
             self.set_enabled(False)
-            fg = user32.GetForegroundWindow()
+            if fg is None:
+                fg = user32.GetForegroundWindow()
             for h in targets:
-                if h != fg:
-                    release_window_mouse(h)
+                release_window_mouse(h)
+            if fg and fg not in targets:
+                release_window_mouse(fg)
             release_cursor_clip()
+            time.sleep(0.05)  # 给同步线程还原注入客户端一点时间
+            switched = False
+            try:
+                switched = bool(force_foreground_window(ui_hwnd)) if ui_hwnd else False
+            except Exception:
+                switched = False
+            minimized = False
+            if not switched and fg and fg in targets:
+                try:
+                    user32.ShowWindow(fg, 6)  # SW_MINIMIZE：打断前台游戏可能持有的鼠标独占
+                    minimized = True
+                except Exception:
+                    minimized = False
+            release_cursor_clip()
+            if switched:
+                msg = "异常检测：已停止同步并切回本程序窗口以强制释放鼠标；请点击游戏窗口恢复后重新开启同步"
+            elif minimized:
+                msg = "异常检测：已停止同步并最小化前台游戏窗口以强制释放鼠标；请恢复游戏窗口后重新开启同步"
+            else:
+                msg = "异常检测：已停止同步并尝试释放鼠标抓取；如仍无法移动鼠标请按 Ctrl+Alt+Del"
+            self.log(msg)
+            with self.lock:
+                now_ts = time.time()
+                self.watchdog_stats["last_recovery_at"] = now_ts
+                self.watchdog_stats["auto_stopped_count"] = int(
+                    self.watchdog_stats.get("auto_stopped_count", 0)) + 1
+                self.watchdog_stats["last_recovery"] = msg
             self.events.put(("sync_auto_stopped",))
-            diag_log("已执行光标锁定自动恢复：停止同步并还原后台注入")
+            diag_log("已执行光标锁定自动恢复：停止同步并还原后台注入；前台=0x%X 切回程序=%s 最小化前台=%s" % (
+                int(fg or 0), switched, minimized))
         except Exception as e:
             diag_log("光标锁定自动恢复异常：%s" % e)
 
@@ -1748,6 +1837,8 @@ class AutoCalibrator:
             follow = eng.follow_mode
             parked = set(eng.parked)
             teleport_held = set(eng._teleport_hold)
+            auto_tp_enabled = bool(getattr(eng, "auto_teleport_enabled", False))
+            auto_tp = getattr(eng, "auto_teleporter", None)
         self._blocked.clear()
         fg = user32.GetForegroundWindow()
         if fg != self._last_fg:
@@ -1769,6 +1860,29 @@ class AutoCalibrator:
         if not main or not main.get("ok") or not main.get("loaded") or not main.get("camera"):
             self.disengage_all("读取主号坐标失败")
             self._set_status("自动校准不可用：无法读取游戏内存或镜头未就绪（请以管理员身份运行；游戏更新后特征码可能失效）")
+            return
+        # 房区自动校准准入：主号与跟随者同住宅区、同小区、室内外状态一致时才允许走位；
+        # 跨小区/室内外不同交给房区自动传送或手动处理，避免旧版按坐标跨区走位/卡地形/打断传送。
+        main_hs_status = "outside"
+        main_housing = None
+        try:
+            main_mem = self._memory.get(window_pid(fg))
+            if main_mem is not None:
+                main_hs_status, main_housing = main_mem.housing_lookup()
+        except Exception:
+            main_hs_status, main_housing = "unavailable", None
+        in_housing_zone = (
+            main.get("map_id") in HOUSING_MAP_NAMES
+            or int(main.get("map_id") or 0) == 0
+            or main.get("territory") in HOUSING_TERRITORY_WARDS
+        )
+        if main_hs_status == "unavailable" and in_housing_zone:
+            self.disengage_all("住宅区信息读取失败")
+            self._set_status("")
+            return
+        if main_hs_status == "outside" and in_housing_zone:
+            self.disengage_all("住宅区边界状态")
+            self._set_status("")
             return
         now = time.perf_counter()
         self._update_main_motion(main, now)
@@ -1799,6 +1913,22 @@ class AutoCalibrator:
             if not snap.get("loaded") or snap["territory"] != main["territory"]:
                 self._disengage(h, "不在同一地图")
                 continue
+            if main_hs_status == "ok":
+                target_hs_status, target_housing = self._housing_for_calib(h)
+                allowed, gate_reason = housing_calibration_gate(
+                    main_hs_status, main_housing, target_hs_status, target_housing)
+                if not allowed:
+                    self._disengage(h, gate_reason)
+                    continue
+                main_key = main_housing.get("house_key") if isinstance(main_housing, dict) else None
+                if main_key and auto_tp_enabled and auto_tp is not None:
+                    try:
+                        # 主号在有效房屋且自动传送开启：小号还没到同一房屋附近时让自动传送优先，避免被自动校准带走
+                        if not auto_tp._target_at_house(snap, target_housing, main_key, main_housing, main):
+                            self._disengage(h, "房区自动传送等待中")
+                            continue
+                    except Exception:
+                        pass
             dist = math.hypot(snap["pos"][0] - main["pos"][0],
                               snap["pos"][2] - main["pos"][2])
             st = self._state(h)
@@ -1871,9 +2001,9 @@ class AutoCalibrator:
             st["best_dist_t"] = now
         if self._main_stationary and now - st["best_dist_t"] > 2.5:
             self._stop_motion(hwnd, st)
-            st["cooldown"] = now + 4.0
+            st["cooldown"] = now + CALIB_STUCK_COOLDOWN
             self._disengage(hwnd, "")
-            self._log("自动校准：长时间无法靠近目标（可能被地形或其他输入干扰），已归还控制并暂停自动走位 4 秒；请手动挪一下或稍等",
+            self._log("自动校准：长时间无法靠近目标（可能被地形或其他输入干扰），已归还控制并暂停自动走位 %d 秒；请手动挪一下或稍等" % int(CALIB_STUCK_COOLDOWN),
                       force=True)
             return
         desired = math.atan2(-dx, -dz)  # 实测：W 位移方向 = (-sin(DirH), -cos(DirH))
@@ -1908,10 +2038,10 @@ class AutoCalibrator:
         if st["w"] and now - st["progress_t"] >= 1.0:
             if math.hypot(x - st["progress_pos"][0], z - st["progress_pos"][1]) < 0.30:
                 self._stop_motion(hwnd, st)
-                st["cooldown"] = now + 4.0
+                st["cooldown"] = now + CALIB_STUCK_COOLDOWN
                 # 先归还控制（恢复键盘镜像），冷却结束后再由偏差重新触发接管
                 self._disengage(hwnd, "")
-                self._log("自动校准：跟随者被地形挡住，已归还控制并暂停自动走位 4 秒；请手动挪一下或稍等",
+                self._log("自动校准：跟随者被地形挡住，已归还控制并暂停自动走位 %d 秒；请手动挪一下或稍等" % int(CALIB_STUCK_COOLDOWN),
                           force=True)
             else:
                 st["progress_t"] = now
@@ -1974,6 +2104,10 @@ class AutoCalibrator:
                 pass
         self._trail.clear()
 
+    def disengage_window(self, hwnd, reason=""):
+        """只让指定跟随窗口归还校准控制（自动传送只隔离目标窗口，不影响其他跟随者）。"""
+        self._disengage(hwnd, reason)
+
     def release_window(self, hwnd, reason=""):
         """目标窗口被取消勾选或关闭时，立即释放校准按键并移除接管状态。"""
         self._blocked.add(hwnd)
@@ -2018,6 +2152,19 @@ class AutoCalibrator:
                 self._fail_until[pid] = time.perf_counter() + CALIB_READ_BACKOFF
                 self._fail_reason[pid] = str(e)
             return None
+
+    def _housing_for_calib(self, hwnd):
+        """读取跟随窗口的住宅区状态（复用校准器自己的只读内存连接）。"""
+        pid = window_pid(hwnd)
+        mem = self._memory.get(pid) if pid else None
+        if mem is None:
+            mem = self._memory_for(hwnd)
+        if mem is None:
+            return "unavailable", None
+        try:
+            return mem.housing_lookup()
+        except Exception:
+            return "unavailable", None
 
     def _memory_for(self, hwnd):
         pid = window_pid(hwnd)
@@ -2120,6 +2267,68 @@ class AutoTeleporter:
         self._last_fail_text = ""
         self._status_hold_until = 0.0
         self._reset_epoch = 0   # 关闭/重置计数：长流程返回后若已变化则不再记录旧冷却
+        self._tp_flag_seen = {}  # hwnd -> (map_id, first_seen_at, logged) 用于识别滞留的 teleporting 标志
+        self._telemetry = TeleportTelemetry()
+
+    def telemetry(self):
+        """返回供本机只读 API 使用的传送遥测；不读游戏内存、不发送输入。"""
+        eng = self.engine
+        with eng.lock:
+            sync_enabled = bool(getattr(eng, "enabled", False))
+            auto_enabled = bool(getattr(eng, "auto_teleport_enabled", False))
+            follow_mode = bool(getattr(eng, "follow_mode", False))
+            park_active = bool(getattr(eng, "parked", None))
+            targets_count = len(list(getattr(eng, "targets", ()) or ()))
+            hold_targets = sorted(int(h) for h in list(getattr(eng, "_teleport_hold", ()) or ()))
+            configured = {
+                "main_bound": bool(getattr(eng, "teleport_main_name", "")),
+                "alt_bound": bool(getattr(eng, "teleport_alt_name", "")),
+                "teleport_hotkey_set": bool(getattr(eng, "teleport_vk", 0)),
+            }
+            bidirectional = bool(getattr(eng, "teleport_bidirectional", False))
+            status_text = str(getattr(eng, "teleport_status", "") or "")
+        th = self._thread
+        body = self._telemetry.snapshot()
+        try:
+            remaining = max(0.0, float(self._cooldown_until) - time.perf_counter())
+        except Exception:
+            remaining = 0.0
+        body.update({
+            "available": True,
+            "worker_running": bool(th is not None and th.is_alive()),
+            "sync_enabled": sync_enabled,
+            "auto_enabled": auto_enabled,
+            "paused": {"follow_mode": follow_mode, "park_active": park_active},
+            "targets_count": targets_count,
+            "hold_targets": hold_targets,
+            "configured": configured,
+            "bidirectional": bidirectional,
+            "status_text": status_text,
+            "cooldown": {
+                "active": remaining > 0.0,
+                "seconds_remaining": round(remaining, 3),
+            },
+            "active": body.get("active_attempt") is not None,
+        })
+        return body
+
+    @staticmethod
+    def _telemetry_window(name, hwnd, snap):
+        snap = snap if isinstance(snap, dict) else {}
+        try:
+            map_id = int(snap.get("map_id") or 0)
+        except Exception:
+            map_id = 0
+        try:
+            territory = int(snap.get("territory") or 0)
+        except Exception:
+            territory = 0
+        return {
+            "name": str(name or snap.get("name") or ""),
+            "hwnd": int(hwnd) if hwnd else None,
+            "map_id": map_id,
+            "territory": territory,
+        }
 
     # ---------- 生命周期 ----------
     def start(self):
@@ -2204,19 +2413,29 @@ class AutoTeleporter:
             self._cooldown_until = 0.0
             self._cooldown_key = None
             self._set_status("")
+            if not auto:
+                self._telemetry.set_phase("disabled", "auto teleport disabled")
+            else:
+                self._telemetry.set_phase("paused", "sync disabled")
             return
         epoch = self._reset_epoch
         if follow or len(targets) < 2:
             self._mismatch.clear()
             self._set_status("自动传送暂停：跟随模式中" if follow else "")
+            if follow:
+                self._telemetry.set_phase("paused", "follow mode")
+            else:
+                self._telemetry.set_phase("waiting", "fewer than two target windows")
             return
         if parked:
             self._mismatch.clear()
             self._set_status("自动传送暂停：定点留守中")
+            self._telemetry.set_phase("paused", "park mode")
             return
         if not main_name or not alt_name:
             self._mismatch.clear()
             self._set_status("自动传送不可用：请先在自动传送设置中绑定主号与小号角色名")
+            self._telemetry.set_phase("waiting", "character bindings missing")
             return
         group_names = []
         for nm in [main_name, alt_name] + list(profiles.keys()):
@@ -2242,6 +2461,7 @@ class AutoTeleporter:
             if alt_name not in win_by_name:
                 missing.append("小号 %s" % alt_name)
             self._set_status("自动传送待命：未找到绑定角色（%s；请确认已登录并勾选对应窗口）" % "、".join(missing))
+            self._telemetry.set_phase("waiting", "bound character windows not found")
             return
         main_h, main_snap = win_by_name[main_name]
         alt_h, alt_snap = win_by_name[alt_name]
@@ -2249,6 +2469,7 @@ class AutoTeleporter:
             if fg not in h_to_name:
                 self._mismatch.clear()
                 self._set_status("自动传送待命：请将前台切到已绑定/已配置的角色（%s）" % " / ".join(group_names))
+                self._telemetry.set_phase("waiting", "foreground is not a bound character")
                 return
             controller_name = h_to_name[fg]
             controller_h, controller_snap = win_by_name[controller_name]
@@ -2262,22 +2483,72 @@ class AutoTeleporter:
                         h_to_name[fg], main_name))
                 else:
                     self._set_status("自动传送待命：请切回绑定主号 %s 的窗口" % main_name)
+                self._telemetry.set_phase("paused" if fg in h_to_name else "waiting",
+                                          "foreground is not the bound main character")
                 return
         if not controller_snap or not controller_snap.get("loaded"):
             self._mismatch.clear()
             self._set_status("自动传送待命：控制角色地图尚未就绪")
+            self._telemetry.set_phase("waiting", "controller map not ready")
             return
-        if controller_snap.get("teleporting"):
+        controller_tp = self._effective_teleporting(controller_h, controller_snap)
+        if controller_tp is None:
+            self._mismatch.clear()
+            self._set_status("自动传送暂停：无法读取控制角色传送状态（安全停止）")
+            self._telemetry.set_phase("waiting", "controller teleport state unknown")
+            return
+        if controller_tp:
             self._mismatch.clear()
             self._set_status("自动传送暂停：控制角色 %s 正在传送/读图中…" % controller_name)
+            self._telemetry.set_phase("waiting", "controller is teleporting")
             return
         if controller_snap.get("dead"):
             self._mismatch.clear()
             self._set_status("自动传送暂停：控制角色 %s 已死亡，等待复活…" % controller_name)
+            self._telemetry.set_phase("waiting", "controller is dead")
             return
         if controller_snap.get("in_combat"):
             self._mismatch.clear()
             self._set_status("自动传送暂停：控制角色 %s 正在战斗中，等待脱战…" % controller_name)
+            self._telemetry.set_phase("waiting", "controller is in combat")
+            return
+        controller_hs_status, controller_housing = self._housing_lookup_for(controller_h)
+        try:
+            controller_map = int(controller_snap.get("map_id") or 0)
+            controller_terr = int(controller_snap.get("territory") or 0)
+        except Exception:
+            controller_map = controller_terr = 0
+        in_housing_zone = (controller_map in HOUSING_MAP_NAMES
+                           or controller_terr in HOUSING_TERRITORY_WARDS)
+        if controller_hs_status == "unavailable":
+            # 住宅区信息读不到时 fail-closed：住宅地图/室内(地图0)/住宅 Territory 都不猜、不走普通回退
+            if in_housing_zone or controller_map == 0:
+                self._mismatch.clear()
+                self._set_status("自动传送暂停：无法读取住宅区信息（安全停止，不自动传送）")
+                self._telemetry.set_phase("waiting", "controller housing state unavailable")
+                return
+            controller_housing = None
+        housing_mode = controller_hs_status == "ok"
+        controller_house_key = (controller_housing or {}).get("house_key") if housing_mode else None
+        if housing_mode and (not controller_house_key or controller_housing.get("apartment")):
+            self._mismatch.clear()
+            if controller_housing.get("apartment"):
+                self._set_status("自动传送待命：公寓暂不支持自动传送（不传送）")
+            else:
+                self._set_status("自动传送待命：控制角色在住宅区但不在房屋门口/屋内（不传送）")
+            self._telemetry.set_phase("waiting", "controller is not at a supported house")
+            return
+        if not housing_mode and in_housing_zone:
+            # 控制角色仍在住宅地图/领地但 HousingManager 未给出有效门牌（如站在住宅区边界/过渡态）：
+            # 不再掉回普通跨图传送，避免“走出房屋范围后又呼出传送菜单”。
+            self._mismatch.clear()
+            self._set_status("自动传送待命：控制角色在住宅区但未读取到有效房屋门牌（不传送）")
+            self._telemetry.set_phase("waiting", "controller house key unavailable")
+            return
+        if not housing_mode and controller_map == 0:
+            self._mismatch.clear()
+            self._set_status("自动传送待命：控制角色地图 ID 为 0（地图过渡中），等待就绪")
+            self._telemetry.set_phase("waiting", "controller map id is zero")
             return
         cand_names = [nm for nm in group_names if nm != controller_name] if bidirectional else [
             nm for nm in group_names if nm != main_name]
@@ -2291,7 +2562,11 @@ class AutoTeleporter:
             if not ts or not ts.get("loaded"):
                 busy_reason = "自动传送待命：传送角色 %s 地图尚未就绪" % nm
                 continue
-            if ts.get("teleporting"):
+            target_tp = self._effective_teleporting(th, ts)
+            if target_tp is None:
+                busy_reason = "自动传送暂停：无法读取传送角色 %s 传送状态（安全停止）" % nm
+                continue
+            if target_tp:
                 busy_reason = "自动传送暂停：传送角色 %s 正在传送/读图中，稍后自动接管" % nm
                 continue
             if ts.get("dead"):
@@ -2304,20 +2579,48 @@ class AutoTeleporter:
         if not candidate_items:
             self._mismatch.clear()
             self._set_status(busy_reason or "自动传送待命：没有可传送的角色窗口")
+            self._telemetry.set_phase("waiting", "no eligible target window")
             return
         now = time.perf_counter()
         chosen = None
-        confirming = cooling = same_any = False
+        confirming = cooling = same_any = housing_no_match = housing_unknown = False
         for nm, th, ts in candidate_items:
-            same_map = (ts.get("map_id") == controller_snap.get("map_id")
-                        and ts.get("territory") == controller_snap.get("territory"))
-            if same_map:
-                self._mismatch.pop(th, None)
-                self._cooldowns.pop(th, None)
-                same_any = True
-                continue
-            key = (controller_snap.get("map_id"), controller_snap.get("territory"),
-                   ts.get("map_id"), ts.get("territory"), nm)
+            if housing_mode:
+                # 房区传送（一期仅部队房）：按大号当前房屋 HouseId 与小号名下部队房门牌精确匹配；
+                # 只有同区同号才触发，同住宅区不同小区/空地都不传送。
+                target_hs_status, target_home = self._housing_lookup_for(th)
+                if target_hs_status == "unavailable":
+                    self._mismatch.pop(th, None)
+                    housing_unknown = True
+                    continue
+                if self._target_at_house(ts, target_home, controller_house_key,
+                                         controller_housing, controller_snap):
+                    self._mismatch.pop(th, None)
+                    self._cooldowns.pop(th, None)
+                    same_any = True
+                    continue
+                owned = self._owned_housing_for(th) or {}
+                fc = owned.get("fc")
+                try:
+                    fc_key = (int(fc.get("territory") or 0), int(fc.get("ward") or 0), int(fc.get("plot") or 0)) if fc else None
+                except Exception:
+                    fc_key = None
+                if fc_key != controller_house_key:
+                    self._mismatch.pop(th, None)
+                    housing_no_match = True
+                    continue
+                # 冷却 key 只用控制角色门牌 + 角色名：避免小号落地门牌字段在 0/精确门牌间抖动时绕过冷却反复触发
+                key = ("house", controller_house_key, nm)
+            else:
+                same_map = (ts.get("map_id") == controller_snap.get("map_id")
+                            and ts.get("territory") == controller_snap.get("territory"))
+                if same_map:
+                    self._mismatch.pop(th, None)
+                    self._cooldowns.pop(th, None)
+                    same_any = True
+                    continue
+                key = (controller_snap.get("map_id"), controller_snap.get("territory"),
+                       ts.get("map_id"), ts.get("territory"), nm)
             rec = self._mismatch.get(th)
             if rec is None or rec[0] != key:
                 self._mismatch[th] = (key, now)
@@ -2333,52 +2636,99 @@ class AutoTeleporter:
             chosen = (nm, th, ts, key)
             break
         if chosen is None:
+            if housing_mode:
+                if confirming:
+                    self._set_status("自动传送检测：房区门牌匹配，确认中…")
+                    self._telemetry.set_phase("debouncing", "housing match pending stability window")
+                elif cooling:
+                    self._set_status("自动传送冷却中：上次失败，稍后自动重试或请手动处理")
+                    self._telemetry.set_phase("cooling_down", "housing target cooling down")
+                elif housing_unknown:
+                    self._set_status("自动传送待命：无法读取传送角色住宅区信息（安全停止）")
+                    self._telemetry.set_phase("waiting", "target housing state unavailable")
+                elif housing_no_match:
+                    self._set_status("自动传送待命：主号所在房屋与小号名下部队房不在同一区/门牌（不传送）")
+                    self._telemetry.set_phase("waiting", "no matching fc house")
+                elif same_any and time.perf_counter() >= self._status_hold_until:
+                    self._set_status("自动传送待命：两个角色已在同一房屋")
+                    self._telemetry.set_phase("waiting", "already at the same house")
+                return
             if confirming:
                 self._set_status("自动传送检测：控制与传送角色不同地图，确认中…")
+                self._telemetry.set_phase("debouncing", "map mismatch pending stability window")
             elif cooling:
                 self._set_status("自动传送冷却中：上次失败，稍后自动重试或请手动处理")
+                self._telemetry.set_phase("cooling_down", "target cooling down")
             elif same_any and time.perf_counter() >= self._status_hold_until:
                 self._set_status("自动传送待命：两个角色同图" if len(candidate_items) == 1 else "自动传送待命：所有跟随角色同图")
+                self._telemetry.set_phase("waiting", "all eligible followers are on the same map")
             return
         target_name, h, snap, key = chosen
         if not tp_vk:
             self._set_status("自动传送不可用：未设置传送菜单键（键位设置 → 传送菜单键）")
+            self._telemetry.set_phase("waiting", "teleport hotkey not configured")
             return
         list_entries = self._teleport_list_for(h)
-        if list_entries:
-            # 优先直接用 Telepo 完整可见列表（住宅条目 + 静态条目，索引与游戏界面完全一致）
-            entry, idx, total, reason = resolve_teleport_target_from_teleport_list(controller_snap, list_entries)
+        if not list_entries:
+            # fail-closed：自动执行必须依赖实时 TeleportList；配置回退列表只用于界面展示，不驱动自动按键
+            self._set_status("自动传送不可用：无法读取被传送角色实时传送列表（安全停止，不自动按键）")
+            self._telemetry.set_phase("waiting", "live teleport list unavailable")
+            return
+        if housing_mode:
+            entry, idx, total, reason = resolve_fc_house_teleport(
+                controller_housing, list_entries, self._owned_housing_for(h) or {})
         else:
-            profile = profiles.get(target_name) or {}
-            unlocked = list(profile.get("unlocked") or [])
-            housing = list(profile.get("housing") or [])
-            live_ids = self._unlocked_for(h)
-            if live_ids is not None:
-                live_unlocked = [item[1] for item in AETHERITE_CATALOG if item[1] in live_ids]
-                if set(live_unlocked) != set(unlocked):
-                    self._log("自动传送：已按 %s 实时解锁状态校准传送列表（%d 个静态以太之光，配置为 %d 个）" % (
-                        target_name, len(live_unlocked), len(unlocked)), force=True)
-                unlocked = live_unlocked
-            entry, idx, _visible, reason = resolve_teleport_target(controller_snap, unlocked, housing)
-            total = len(_visible) if _visible else 0
+            # 直接用 Telepo 完整可见列表（住宅条目 + 静态条目，索引与游戏界面完全一致）
+            entry, idx, total, reason = resolve_teleport_target_from_teleport_list(controller_snap, list_entries)
         if entry is None:
             self._set_status(reason)
+            self._telemetry.set_phase("waiting", "destination resolution failed")
             return
         if epoch != self._reset_epoch or not self.engine.auto_teleport_enabled:
             return
+        expect_house_key = controller_house_key if housing_mode else None
+        destination = {
+            "label": format_aetherite_entry(entry),
+            "key": str(entry.get("key", "")),
+            "aetheryte_id": entry.get("id"),
+            "map_id": entry.get("map_id"),
+            "territory": entry.get("territory"),
+            "custom": bool(entry.get("custom", False)),
+            "index_zero_based": int(idx),
+            "index_one_based": int(idx) + 1,
+            "visible_total": int(total),
+        }
+        self._telemetry.begin_attempt(
+            controller=self._telemetry_window(controller_name, controller_h, controller_snap),
+            target=self._telemetry_window(target_name, h, snap),
+            destination=destination,
+            list_source="telepo_live",
+            housing_mode=housing_mode,
+            expect_house_key=expect_house_key,
+        )
         self._active_hwnd = h
         self._main_hwnd = controller_h
         self._abort.clear()
-        self.engine.begin_teleport_hold(h)
         ok = False
         msg = "自动传送已取消"
         try:
-            ok, msg = self._run_teleport(h, entry, idx, total, tp_mods, tp_vk, controller_snap, snap)
+            try:
+                self.engine.begin_teleport_hold(h)
+                ok, msg = self._run_teleport(
+                    h, entry, idx, total, tp_mods, tp_vk, controller_snap, snap,
+                    expect_house_key=expect_house_key)
+            except Exception as e:
+                ok = False
+                msg = "自动传送异常：%s" % e
+                raise
         finally:
             try:
                 self.engine.end_teleport_hold(h)
             except Exception:
                 pass
+            outcome = "succeeded" if ok else (
+                "cancelled" if msg.startswith("自动传送已取消") else "failed")
+            self._telemetry.finish_attempt(outcome, msg)
             self._active_hwnd = None
             self._main_hwnd = None
             self._mismatch.pop(h, None)
@@ -2409,71 +2759,214 @@ class AutoTeleporter:
             self._log(msg, force=True)
 
     # ---------- 执行序列 ----------
-    def _run_teleport(self, hwnd, entry, idx, total, mods, vk, main_snap, follower_snap):
+    def _run_teleport(self, hwnd, entry, idx, total, mods, vk, main_snap, follower_snap,
+                      expect_house_key=None):
         target_name = format_aetherite_entry(entry)
+        if self._combat_aborted():
+            return False, "自动传送已取消（检测到战斗/死亡，已中止传送并释放目标窗口）"
         self._set_status("自动传送中：正在打开发送角色的传送菜单…")
         self._log("自动传送：控制 %s（地图 ID %s）→ 传送 %s（地图 ID %s），目标 %s（可见列表第 %d/%d 项）" % (
             main_snap.get("name") or "?", main_snap.get("map_id"),
             follower_snap.get("name") or "?", follower_snap.get("map_id"),
             target_name, idx + 1, total), force=True)
-        # 先打开一次；随后 ESC 关闭再用快捷键重开，强制回到键盘导航的列表首行状态，
-        # 避免首次打开时 A（鼠标模式）/B（列表首行）不确定导致向下次数差一行。
-        # 菜单键与导航键使用较慢的按下/间隔时长：后台窗口帧率低时，过短按键会在两帧之间被吞掉。
-        diag_log("自动传送步骤：开始发送传送菜单键（hwnd=0x%X，目标索引=%d/%d）" % (hwnd, idx + 1, total))
-        if not self.engine._post_key_combo(hwnd, mods, vk, slow=True):
-            return False, "自动传送失败：向小号窗口发送传送菜单键失败"
-        if not self._wait_menu_state(hwnd, True, TELEPORT_OPEN_WAIT):
-            return False, "自动传送失败：传送菜单未能打开（请检查传送快捷键或游戏焦点）" if not self._aborted() else "自动传送已取消"
-        self._set_status("自动传送中：正在重置传送列表焦点…")
-        if not self._tap(hwnd, VK_ESCAPE):
-            return False, "自动传送失败：向小号发送 ESC 关闭传送界面失败"
-        if not self._wait_menu_state(hwnd, False, TELEPORT_CLOSE_WAIT):
-            return False, "自动传送失败：传送菜单未能关闭" if not self._aborted() else "自动传送已取消"
-        if not self.engine._post_key_combo(hwnd, mods, vk, slow=True):
-            return False, "自动传送失败：向小号窗口发送传送菜单键失败"
-        if not self._wait_menu_state(hwnd, True, TELEPORT_OPEN_WAIT):
-            return False, "自动传送失败：传送菜单未能重新打开" if not self._aborted() else "自动传送已取消"
-        if not self._sleep_checked(TELEPORT_NAV_SETTLE):
-            return False, "自动传送已取消"
-        self._set_status("自动传送中：正在选择目的地…")
-        steps = max(0, idx)
-        diag_log("自动传送步骤：菜单已重开，开始下移 %d 次（hold=%.0fms gap=%.0fms）" % (
-            steps, TELEPORT_NAV_HOLD * 1000, TELEPORT_NAV_GAP * 1000))
-        for i in range(steps):
+        self._log("自动传送：仅隔离目标窗口 %s 的同步输入（其他跟随者照常同步）" % (
+            follower_snap.get("name") or "?"), force=True)
+        menu_state = {"open": False}
+        try:
+            # 先打开一次；随后 ESC 关闭再用快捷键重开，强制回到键盘导航的列表首行状态，
+            # 避免首次打开时 A（鼠标模式）/B（列表首行）不确定导致向下次数差一行。
+            # 菜单键与导航键使用较慢的按下/间隔时长：后台窗口帧率低时，过短按键会在两帧之间被吞掉。
+            diag_log("自动传送步骤：开始发送传送菜单键（hwnd=0x%X，目标索引=%d/%d）" % (hwnd, idx + 1, total))
+            self._telemetry.set_phase("opening_menu", "send teleport menu hotkey (first open)")
+            posted = self.engine._post_key_combo(hwnd, mods, vk, slow=True)
+            self._telemetry.record_action("open_teleport_menu", posted,
+                                          key="teleport_hotkey", detail="first_open")
+            if not posted:
+                return False, "自动传送失败：向小号窗口发送传送菜单键失败"
+            menu_state["open"] = True
+            ok, err = self._wait_menu_state(hwnd, True, TELEPORT_OPEN_WAIT)
+            if not ok:
+                return False, err
+            self._set_status("自动传送中：正在重置传送列表焦点…")
+            self._telemetry.set_phase("resetting_menu", "close initially opened menu with ESC")
+            posted = self._tap(hwnd, VK_ESCAPE)
+            self._telemetry.record_action("close_teleport_menu", posted,
+                                          key="ESC", detail="reset_focus")
+            if not posted:
+                return False, "自动传送失败：向小号发送 ESC 关闭传送界面失败"
+            ok, err = self._wait_menu_state(hwnd, False, TELEPORT_CLOSE_WAIT)
+            if not ok:
+                return False, err
+            menu_state["open"] = False
+            self._telemetry.set_phase("opening_menu", "reopen teleport menu to reset list focus")
+            posted = self.engine._post_key_combo(hwnd, mods, vk, slow=True)
+            self._telemetry.record_action("open_teleport_menu", posted,
+                                          key="teleport_hotkey", detail="reopen")
+            if not posted:
+                return False, "自动传送失败：向小号窗口发送传送菜单键失败"
+            menu_state["open"] = True
+            ok, err = self._wait_menu_state(hwnd, True, TELEPORT_OPEN_WAIT)
+            if not ok:
+                return False, err
+            if not self._sleep_checked(TELEPORT_NAV_SETTLE):
+                return False, "自动传送已取消"
+            # 重开后先读真实选中行：初始行不是 0 时只补足差值；读不到/冲突则安全停止，不盲按。
+            self._set_status("自动传送中：正在校验传送列表当前选中项…")
+            self._telemetry.set_phase("navigating", "verify initial selected row before navigation")
+            ok_sel, ui = self._wait_selection(hwnd, None, TELEPORT_SELECTION_TIMEOUT)
+            if not ok_sel:
+                if isinstance(ui, dict) and ui.get("available") and ui.get("menu_open"):
+                    return False, "自动传送失败：无法校验传送列表当前选中项（安全停止）"
+                if isinstance(ui, dict) and ui.get("available") and not ui.get("menu_open"):
+                    return False, "自动传送失败：传送菜单已关闭（安全停止）"
+                return False, "自动传送失败：无法读取传送菜单选中项（安全停止）"
+            cur_idx = int(ui.get("selected_index"))
+            if cur_idx > idx:
+                return False, "自动传送失败：传送列表初始选中项校验异常（目标第 %d 项，当前第 %d 项），已安全停止" % (
+                    idx + 1, cur_idx + 1)
+            steps = idx - cur_idx
+            diag_log("自动传送步骤：菜单已重开，初始选中索引=%d（目标=%d），开始下移 %d 次（hold=%.0fms gap=%.0fms）" % (
+                cur_idx, idx, steps, TELEPORT_NAV_HOLD * 1000, TELEPORT_NAV_GAP * 1000))
+            self._set_status("自动传送中：正在选择目的地…")
+            self._telemetry.set_phase("navigating", "send verified navigation steps toward target index")
+            prev = cur_idx
+            for i in range(steps):
+                if self._aborted():
+                    return False, "自动传送已取消"
+                if self._combat_aborted():
+                    return False, "自动传送已取消（检测到战斗/死亡，已中止传送并释放目标窗口）"
+                expected = prev + 1
+                posted = self._tap(hwnd, TELEPORT_NAV_DOWN_VK)
+                self._telemetry.record_action(
+                    "navigate_down", posted, key="NUMPAD2",
+                    detail="step %d/%d expect_index=%d" % (i + 1, steps, expected),
+                    index=i, total=total)
+                if not posted:
+                    return False, "自动传送失败：向小号发送导航键失败"
+                ok_sel, ui = self._wait_selection(hwnd, expected, TELEPORT_SELECTION_TIMEOUT)
+                retries = 0
+                while not ok_sel:
+                    actual = ui.get("selected_index") if isinstance(ui, dict) else None
+                    # 仅当确认菜单仍开且选中行确实没动（不是越过目标）时，才条件补按并复查
+                    if not (isinstance(ui, dict) and ui.get("available") and ui.get("menu_open")
+                            and actual == prev):
+                        break
+                    if retries >= TELEPORT_NAV_RETRIES:
+                        break
+                    retries += 1
+                    diag_log("自动传送步骤：下移后选中项未变化（仍为 %d），第 %d 次补按并复查" % (prev, retries))
+                    posted = self._tap(hwnd, TELEPORT_NAV_DOWN_VK)
+                    self._telemetry.record_action(
+                        "navigate_down", posted, key="NUMPAD2",
+                        detail="retry%d step %d/%d expect_index=%d" % (retries, i + 1, steps, expected),
+                        index=i, total=total)
+                    if not posted:
+                        return False, "自动传送失败：向小号发送导航键失败"
+                    ok_sel, ui = self._wait_selection(hwnd, expected, TELEPORT_SELECTION_TIMEOUT)
+                if not ok_sel:
+                    actual = ui.get("selected_index") if isinstance(ui, dict) else None
+                    if isinstance(ui, dict) and ui.get("available") and not ui.get("menu_open"):
+                        return False, "自动传送失败：选择目的地时传送菜单被关闭（安全停止）"
+                    if not (isinstance(ui, dict) and ui.get("available")):
+                        return False, "自动传送失败：无法读取传送菜单选中项（安全停止）"
+                    return False, (
+                        "自动传送失败：传送列表选中项校验失败（期望索引 %d/第 %d 项，实际 %s），已安全停止"
+                        % (expected, expected + 1,
+                           ("索引 %d/第 %d 项" % (actual, actual + 1)) if isinstance(actual, int) else "未知"))
+                prev = expected
+                if (i + 1) % 8 == 0 or i == steps - 1:
+                    self._set_status("自动传送中：正在选择目的地（%d/%d）…" % (i + 1, steps))
+                if i == steps - 1:
+                    diag_log("自动传送步骤：已完成 %d 次下移并校验选中索引=%d，准备确认" % (steps, prev))
+            # 确认前再校验一次最终选中行，确保不是错行传送
+            ok_final, ui = self._wait_selection(hwnd, idx, TELEPORT_SELECTION_TIMEOUT)
+            if not ok_final:
+                actual = ui.get("selected_index") if isinstance(ui, dict) else None
+                if isinstance(ui, dict) and ui.get("available") and not ui.get("menu_open"):
+                    return False, "自动传送失败：确认前传送菜单已关闭（安全停止）"
+                if not (isinstance(ui, dict) and ui.get("available")):
+                    return False, "自动传送失败：无法读取传送菜单选中项（安全停止）"
+                return False, (
+                    "自动传送失败：确认前选中项校验失败（期望索引 %d/第 %d 项，实际 %s），已安全停止"
+                    % (idx, idx + 1,
+                       ("索引 %d/第 %d 项" % (actual, actual + 1)) if isinstance(actual, int) else "未知"))
+            self._set_status("自动传送中：正在确认并等待落地校验…")
+            if not self._sleep_checked(TELEPORT_NAV_SETTLE):
+                return False, "自动传送已取消"
             if self._aborted():
                 return False, "自动传送已取消"
-            if not self._tap(hwnd, TELEPORT_NAV_DOWN_VK):
-                return False, "自动传送失败：向小号发送导航键失败"
-            if i == steps - 1:
-                diag_log("自动传送步骤：已完成 %d 次下移，准备确认" % steps)
-        self._set_status("自动传送中：正在确认并等待落地校验…")
-        if not self._sleep_checked(TELEPORT_NAV_SETTLE):
-            return False, "自动传送已取消"
-        if self._aborted():
-            return False, "自动传送已取消"
-        if not self._tap(hwnd, TELEPORT_NAV_OK_VK):
-            return False, "自动传送失败：向小号发送确认键失败"
-        started = False
-        deadline = time.perf_counter() + TELEPORT_CONFIRM_WAIT
-        while time.perf_counter() < deadline:
-            # 确认已经发出：之后即使前台暂时切走也继续等待咏唱/读图，不再取消本次传送
-            if self._hard_aborted():
-                return False, "自动传送已取消（同步关闭/程序退出）"
-            snap = self._snapshot(hwnd)
-            if snap and snap.get("ok"):
-                if snap.get("teleporting") or (not snap.get("loaded")) or _teleport_entry_matches_main(
-                        entry, int(snap.get("map_id") or 0), int(snap.get("territory") or 0)):
-                    started = True
-                    break
-            time.sleep(0.08)
-        diag_log("自动传送步骤：已发送确认（started=%s），进入落地等待" % started)
-        # 传送有咏唱/读条时间，期间地图与 loaded 可能暂未变化（实测确认到落地约 7~8 秒）；
-        # 不能过早补按 0，否则会落在咏唱期内。等待 10 秒仍无变化才补按一次确认以兼容费用/使用券弹窗。
-        return self._wait_landing(hwnd, entry, target_name, allow_retry=not started,
-                                  start_map=follower_snap.get("map_id") if isinstance(follower_snap, dict) else None,
-                                  start_territory=follower_snap.get("territory") if isinstance(follower_snap, dict) else None)
+            self._telemetry.set_phase("confirming", "send confirm hotkey for selected target")
+            posted = self._tap(hwnd, TELEPORT_NAV_OK_VK)
+            self._telemetry.record_action("confirm_destination", posted,
+                                          key="NUMPAD0", detail="initial_confirm")
+            if not posted:
+                return False, "自动传送失败：向小号发送确认键失败"
+            started = False
+            deadline = time.perf_counter() + TELEPORT_CONFIRM_WAIT
+            while time.perf_counter() < deadline:
+                # 确认已经发出：之后即使前台暂时切走也继续等待咏唱/读图，不再取消本次传送
+                if self._hard_aborted():
+                    return False, "自动传送已取消（同步关闭/程序退出）"
+                if self._combat_aborted():
+                    return False, "自动传送已取消（检测到战斗/死亡，已中止传送并释放目标窗口）"
+                snap = self._snapshot(hwnd)
+                if snap and snap.get("ok"):
+                    map_id = int(snap.get("map_id") or 0)
+                    terr = int(snap.get("territory") or 0)
+                    if self._effective_teleporting(hwnd, snap) is True or (not snap.get("loaded")):
+                        started = True
+                        menu_state["open"] = False
+                        break
+                    if _teleport_entry_matches_main(entry, map_id, terr):
+                        # 房区同图传送时目标本来就在同地图，必须看到门牌到位/进入读图才算已开始
+                        if expect_house_key is None or self._at_expected_house(hwnd, expect_house_key):
+                            started = True
+                            menu_state["open"] = False
+                            break
+                time.sleep(0.08)
+            diag_log("自动传送步骤：已发送确认（started=%s），进入落地等待" % started)
+            self._telemetry.set_phase("waiting_landing", "confirm posted; awaiting teleport/landing")
+            # 传送有咏唱/读条时间，期间地图与 loaded 可能暂未变化（实测确认到落地约 7~8 秒）；
+            # 不能过早补按 0，否则会落在咏唱期内。等待 10 秒仍无变化才补按一次确认以兼容费用/使用券弹窗。
+            return self._wait_landing(hwnd, entry, target_name, allow_retry=not started,
+                                      start_map=follower_snap.get("map_id") if isinstance(follower_snap, dict) else None,
+                                      start_territory=follower_snap.get("territory") if isinstance(follower_snap, dict) else None,
+                                      expect_house_key=expect_house_key, menu_state=menu_state)
+        finally:
+            if menu_state["open"]:
+                self._close_teleport_menu(hwnd)
+            # 成功落地后菜单由游戏自动关闭；补读一次让 ui_observation 不停留在上一步的 menu_open=true
+            try:
+                self._observe_ui_state(self._teleport_ui_for(hwnd))
+            except Exception:
+                pass
 
-    def _wait_landing(self, hwnd, entry, target_name, allow_retry=False, start_map=None, start_territory=None):
+    def _close_teleport_menu(self, hwnd):
+        """非成功结束时尽量向目标窗口补按 ESC 关闭残留传送界面，避免小号卡在 UI 中。"""
+        try:
+            if not hwnd or not user32.IsWindow(hwnd):
+                return
+            diag_log("自动传送步骤：结束前补按 ESC 关闭残留传送菜单（hwnd=0x%X）" % hwnd)
+            posted = self._tap(hwnd, VK_ESCAPE)
+            self._telemetry.record_action("close_teleport_menu", posted,
+                                          key="ESC", detail="cleanup_residual_menu")
+            deadline = time.perf_counter() + TELEPORT_CLOSE_WAIT
+            while time.perf_counter() < deadline:
+                ui = self._read_menu_ui(hwnd)
+                if isinstance(ui, dict) and ui.get("available") and not ui.get("menu_open"):
+                    break
+                time.sleep(0.08)
+        except Exception:
+            pass
+
+    def _at_expected_house(self, hwnd, expect_house_key):
+        if not expect_house_key:
+            return True
+        hs = self._housing_state_for(hwnd)
+        return bool(hs and hs.get("house_key") == expect_house_key)
+
+    def _wait_landing(self, hwnd, entry, target_name, allow_retry=False, start_map=None, start_territory=None,
+                      expect_house_key=None, menu_state=None):
         now = time.perf_counter()
         deadline = now + TELEPORT_LAND_TIMEOUT
         retries_left = TELEPORT_CONFIRM_RETRIES if allow_retry else 0
@@ -2483,22 +2976,66 @@ class AutoTeleporter:
         while time.perf_counter() < deadline:
             if self._hard_aborted():
                 return False, "自动传送已取消（同步关闭/程序退出）"
+            if self._combat_aborted():
+                return False, "自动传送已取消（检测到战斗/死亡，已中止传送并释放目标窗口）"
             snap = self._snapshot(hwnd)
             if snap and snap.get("ok"):
                 map_id = int(snap.get("map_id") or 0)
                 terr = int(snap.get("territory") or 0)
                 last_map = map_id
                 loaded = bool(snap.get("loaded"))
-                if loaded and _teleport_entry_matches_main(entry, map_id, terr):
-                    return True, "自动传送完成：传送角色已到达 %s（地图 ID %s），已恢复同步" % (
-                        target_name, snap.get("map_id"))
-                if not loaded or snap.get("teleporting"):
+                tp_flag = snap.get("teleporting")
+                if tp_flag is None:
+                    # 传送状态未知（Telepo 指针缺失/读取失败）：fail-closed，不再自动补按确认
+                    retry_at = None
+                    retries_left = 0
+                hs = None
+                cur_key = None
+                same_map_ok = loaded and _teleport_entry_matches_main(entry, map_id, terr)
+                if expect_house_key is not None and same_map_ok:
+                    hs = self._housing_state_for(hwnd)
+                    cur_key = hs.get("house_key") if hs else None
+                if same_map_ok:
+                    if expect_house_key is None:
+                        if menu_state is not None:
+                            menu_state["open"] = False
+                        return True, "自动传送完成：传送角色已到达 %s（地图 ID %s），已恢复同步" % (
+                            target_name, snap.get("map_id"))
+                    if cur_key == expect_house_key:
+                        if menu_state is not None:
+                            menu_state["open"] = False
+                        return True, "自动传送完成：传送角色已到达 %s（地图 ID %s），已恢复同步" % (
+                            target_name, snap.get("map_id"))
+                    if started and hs and cur_key is None and not hs.get("apartment") \
+                            and hs.get("territory") == expect_house_key[0] \
+                            and hs.get("ward") == expect_house_key[1]:
+                        # 部队房默认传送落点位于地块外圈，HouseUnit=0xFF/plot=0（实测小号落地后距大号约 10 码）；
+                        # 已经过读图且落在目标领地同区，按默认落点判定到达目标房屋，避免误报落点不符并反复传送。
+                        if menu_state is not None:
+                            menu_state["open"] = False
+                        diag_log("自动传送步骤：落点在目标房屋同区默认位置（门牌空），判定到达 %s" % (
+                            expect_house_key,))
+                        return True, "自动传送完成：传送角色已到达 %s（地图 ID %s），已恢复同步" % (
+                            target_name, snap.get("map_id"))
+                    if started and hs and hs.get("territory") == expect_house_key[0]:
+                        # 已进入过读图且落在目标地图，但门牌/区不对：立即报落点不符，避免误判成功或重复传送
+                        diag_log("自动传送步骤：落点门牌不符，目标 %s，实际第%s区/%s号" % (
+                            expect_house_key, hs.get("ward"), hs.get("plot")))
+                        return False, "自动传送失败：落点门牌不符（目标 %s，小号当前第%s区%s号），已停止等待" % (
+                            target_name, hs.get("ward") or "?",
+                            ("第%d号" % hs.get("plot")) if hs.get("plot") else "未在房屋旁")
+                if not loaded or tp_flag is True:
                     started = True
                     retry_at = None  # 已进入读图/传送流程，不再补确认
+                    if menu_state is not None:
+                        menu_state["open"] = False
                 elif start_map is not None and map_id != start_map:
                     started = True
                     retry_at = None
-                if loaded and started and start_map is not None and map_id != start_map:
+                    if menu_state is not None:
+                        menu_state["open"] = False
+                if loaded and started and start_map is not None and map_id != start_map \
+                        and not _teleport_entry_matches_main(entry, map_id, terr):
                     # 已落地到非起点地图但不是目标地图：立即停止等待，避免再白等 30 秒
                     diag_log("自动传送步骤：落点不符，目标地图匹配失败，实际地图 ID %s" % map_id)
                     return False, "自动传送失败：落点不符（目标 %s，小号当前地图 ID %s），已停止等待" % (
@@ -2507,7 +3044,9 @@ class AutoTeleporter:
             if retry_at is not None and now >= retry_at and not started and retries_left > 0:
                 retries_left -= 1
                 diag_log("自动传送步骤：10 秒无读图/地图变化，补按确认一次")
-                self._tap(hwnd, TELEPORT_NAV_OK_VK)
+                posted = self._tap(hwnd, TELEPORT_NAV_OK_VK)
+                self._telemetry.record_action("confirm_destination", posted,
+                                              key="NUMPAD0", detail="retry_confirm")
                 retry_at = None
             # 确认后不再因前台切换取消等待；若补按后仍无变化，由 30 秒超时收尾
             time.sleep(0.18)
@@ -2550,10 +3089,124 @@ class AutoTeleporter:
             return True
         return False
 
+    def _effective_teleporting(self, hwnd, snap):
+        """把 Telepo.ActiveTeleportRequest 结合地图稳定状态解释：
+        实测个别传送完成后该字节可能滞留为 1（角色已在目标地图 loaded=True 且可正常操作）。
+        同地图持续 loaded=True 超过 TELEPORT_FLAG_STALE 时按就绪处理并记一次诊断日志；
+        其他情况仍保持严格等待（读不到返回 None，调用方 fail-closed）。"""
+        raw = snap.get("teleporting") if isinstance(snap, dict) else None
+        if raw is None:
+            self._tp_flag_seen.pop(hwnd, None)
+            return None
+        try:
+            map_id = int(snap.get("map_id") or 0)
+        except Exception:
+            map_id = 0
+        loaded = bool(snap.get("loaded"))
+        if not raw or not loaded or map_id == 0:
+            self._tp_flag_seen.pop(hwnd, None)
+            return bool(raw)
+        now = time.perf_counter()
+        rec = self._tp_flag_seen.get(hwnd)
+        if not rec or rec[0] != map_id:
+            self._tp_flag_seen[hwnd] = (map_id, now, False)
+            return True
+        elapsed = now - rec[1]
+        if elapsed >= TELEPORT_FLAG_STALE:
+            if not rec[2]:
+                self._tp_flag_seen[hwnd] = (map_id, rec[1], True)
+                diag_log("自动传送步骤：传送状态标志滞留（hwnd=0x%X 地图=%d 持续 %.1fs），按就绪处理" % (
+                    hwnd, map_id, elapsed))
+            return False
+        return True
+
+    def _combat_aborted(self):
+        """传送执行期间控制角色或目标角色进入战斗/死亡时中止（主号开始战斗不再等落地）。"""
+        for hwnd in (self._main_hwnd, self._active_hwnd):
+            if not hwnd:
+                continue
+            snap = self._snapshot(hwnd)
+            if snap and snap.get("ok") and (snap.get("in_combat") or snap.get("dead")):
+                return True
+        return False
+
     # ---------- 只读内存快照 ----------
+    def _observe_ui_state(self, ui):
+        try:
+            if not isinstance(ui, dict):
+                self._telemetry.set_ui_observation(
+                    observed=False, menu_open=None, selected_index=None,
+                    selected_aetheryte_id=None, confidence="unknown",
+                    source="addon_teleport", reason="无法读取传送菜单")
+                return
+            if not ui.get("available"):
+                self._telemetry.set_ui_observation(
+                    observed=False, menu_open=None, selected_index=None,
+                    selected_aetheryte_id=None, confidence="unknown",
+                    source="addon_teleport",
+                    reason=str(ui.get("reason") or "无法读取传送菜单"))
+                return
+            menu_open = bool(ui.get("menu_open"))
+            selected = ui.get("selected_index")
+            self._telemetry.set_ui_observation(
+                observed=True, menu_open=menu_open, selected_index=selected,
+                selected_aetheryte_id=None,
+                confidence="high" if (menu_open and selected is not None) else "medium",
+                source="addon_teleport", reason=str(ui.get("reason") or ""))
+        except Exception:
+            pass
+
+    def _read_menu_ui(self, hwnd):
+        ui = self._teleport_ui_for(hwnd)
+        self._observe_ui_state(ui)
+        return ui
+
     def _wait_menu_state(self, hwnd, want_open, fallback_wait):
-        """菜单打开/关闭等待；AgentTeleport 的 AetheryteCount 是总条目数而非开关标志，这里使用固定等待。"""
-        return self._sleep_checked(fallback_wait)
+        """等待 AddonTeleport 菜单打开/关闭（只读 UI 校验，读不到时 fail-closed 返回失败）。"""
+        timeout = max(float(TELEPORT_MENU_TIMEOUT), float(fallback_wait or 0.0))
+        deadline = time.perf_counter() + timeout
+        saw_available = False
+        while True:
+            if self._aborted():
+                return False, "自动传送已取消"
+            ui = self._read_menu_ui(hwnd)
+            if isinstance(ui, dict) and ui.get("available"):
+                saw_available = True
+                if bool(ui.get("menu_open")) == bool(want_open):
+                    return True, ""
+            if time.perf_counter() >= deadline:
+                break
+            time.sleep(0.08)
+        if not saw_available:
+            return False, "自动传送失败：无法读取传送菜单状态（安全停止）"
+        if want_open:
+            return False, "自动传送失败：传送菜单未能打开（请检查传送快捷键或游戏焦点）"
+        return False, "自动传送失败：传送菜单未能关闭"
+
+    def _wait_selection(self, hwnd, want_index, timeout=None):
+        """等待 TreeList 当前选中行可用并等于 want_index；want_index=None 时等待任意有效选中行。
+        返回 (ok, ui)。若菜单关闭或选中项越过目标则立即失败，供调用方安全停止。"""
+        if timeout is None:
+            timeout = TELEPORT_SELECTION_TIMEOUT
+        deadline = time.perf_counter() + max(0.0, float(timeout))
+        last = None
+        while True:
+            if self._aborted():
+                return False, last
+            ui = self._read_menu_ui(hwnd)
+            last = ui
+            if isinstance(ui, dict) and ui.get("available"):
+                if not ui.get("menu_open"):
+                    return False, ui
+                cur = ui.get("selected_index")
+                if cur is not None:
+                    if want_index is None or int(cur) == int(want_index):
+                        return True, ui
+                    if int(cur) > int(want_index):
+                        return False, ui
+            if time.perf_counter() >= deadline:
+                return False, last
+            time.sleep(0.05)
 
     def _agent_teleport_for(self, hwnd):
         mem = self._memory.get(window_pid(hwnd))
@@ -2577,6 +3230,17 @@ class AutoTeleporter:
         except Exception:
             return None
 
+    def _teleport_ui_for(self, hwnd):
+        mem = self._memory.get(window_pid(hwnd))
+        if mem is None:
+            mem = self._memory_for(hwnd)
+        if mem is None:
+            return None
+        try:
+            return mem.teleport_menu_state()
+        except Exception:
+            return None
+
     def _unlocked_for(self, hwnd):
         mem = self._memory.get(window_pid(hwnd))
         if mem is None:
@@ -2585,6 +3249,64 @@ class AutoTeleporter:
             return None
         try:
             return mem.unlocked_aetheryte_ids()
+        except Exception:
+            return None
+
+    def _target_at_house(self, target_snap, target_home, controller_house_key,
+                         controller_housing=None, controller_snap=None):
+        """判断被传送角色是否已在控制角色的同一房屋范围内（含默认传送落点）。
+        - 精确门牌匹配：小号站在房屋领地/屋内（HouseUnit=非 0xFF / 室内 HouseId）
+        - 默认落点：传送后常见 HouseUnit=0xFF/plot=0（站在地块外圈，实测距大号约 10 码），
+          同领地同区再按与主号的水平距离（主号在屋内时按同区）认定已在房屋附近。"""
+        if not controller_house_key or not isinstance(target_home, dict):
+            return False
+        target_key = target_home.get("house_key")
+        if target_key:
+            return tuple(target_key) == tuple(controller_house_key)
+        try:
+            if int(target_home.get("territory") or 0) != controller_house_key[0]:
+                return False
+            if int(target_home.get("ward") or 0) != controller_house_key[1]:
+                return False
+        except Exception:
+            return False
+        if target_home.get("apartment"):
+            return False
+        if bool((controller_housing or {}).get("indoor")):
+            return True
+        try:
+            tp = target_snap.get("pos") if isinstance(target_snap, dict) else None
+            cp = controller_snap.get("pos") if isinstance(controller_snap, dict) else None
+            if tp and cp and len(tp) >= 3 and len(cp) >= 3:
+                dist = math.hypot(float(tp[0]) - float(cp[0]), float(tp[2]) - float(cp[2]))
+                return dist <= HOUSING_SAME_HOUSE_DISTANCE
+        except Exception:
+            pass
+        return False
+
+    def _housing_lookup_for(self, hwnd):
+        mem = self._memory.get(window_pid(hwnd))
+        if mem is None:
+            mem = self._memory_for(hwnd)
+        if mem is None:
+            return "unavailable", None
+        try:
+            return mem.housing_lookup()
+        except Exception:
+            return "unavailable", None
+
+    def _housing_state_for(self, hwnd):
+        status, st = self._housing_lookup_for(hwnd)
+        return st if status == "ok" else None
+
+    def _owned_housing_for(self, hwnd):
+        mem = self._memory.get(window_pid(hwnd))
+        if mem is None:
+            mem = self._memory_for(hwnd)
+        if mem is None:
+            return None
+        try:
+            return mem.owned_housing_entries()
         except Exception:
             return None
 

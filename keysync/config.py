@@ -320,6 +320,51 @@ HOUSING_SLOT_KEYS = tuple(item[0] for item in HOUSING_SLOTS)
 HOUSING_TYPE_LABELS = {item[0]: item[2] for item in HOUSING_SLOTS}
 
 
+def resolve_fc_house_teleport(main_housing, entries, target_owned):
+    """房区传送（一期仅部队房）：大号当前房屋门牌与小号名下部队房精确匹配后，
+    在小号 TeleportList 中选中部队房屋条目；门牌不一致或不在房屋旁则返回不传送原因。"""
+    total = len(entries or [])
+    if not isinstance(main_housing, dict):
+        return None, -1, total, "自动传送跳过：控制角色不在住宅区"
+    try:
+        main_key = (int(main_housing.get("territory") or 0),
+                    int(main_housing.get("ward") or 0),
+                    int(main_housing.get("plot") or 0))
+    except Exception:
+        return None, -1, total, "自动传送跳过：无法读取控制角色房屋门牌"
+    if not all(main_key):
+        return None, -1, total, "自动传送跳过：控制角色不在有效房屋门口/屋内（不传送）"
+    fc = (target_owned or {}).get("fc")
+    if not fc:
+        return None, -1, total, "自动传送跳过：小号名下没有部队房屋（不传送）"
+    try:
+        fc_key = (int(fc.get("territory") or 0), int(fc.get("ward") or 0), int(fc.get("plot") or 0))
+    except Exception:
+        fc_key = (0, 0, 0)
+    if fc_key != main_key:
+        return None, -1, total, "自动传送跳过：主号所在房屋与小号名下部队房不在同一区/门牌（不传送）"
+    for info in entries or []:
+        h = describe_teleport_housing_info(info)
+        if not h or h.get("base") != "fc" or h.get("territory") != main_key[0]:
+            continue
+        # TeleportInfo 0x10 处还带完整 HouseId；有则再核对一次门牌，避免列表/缓存元数据不一致
+        info_house_key = info.get("house_key") if isinstance(info, dict) else None
+        if info_house_key and tuple(info_house_key) != main_key:
+            continue
+        try:
+            idx = int(info.get("index") or 0)
+        except Exception:
+            continue
+        label = "%s 部队房屋（第%d区%d号）" % (h.get("ward") or "住宅区", main_key[1], main_key[2])
+        entry = {
+            "key": "L%d" % idx, "label": label, "zone": "",
+            "region": "冒险者住宅区", "map_id": h["map_id"], "territory": h["territory"],
+            "order": -100000 + idx, "custom": True, "type": "fc", "ward": h.get("ward", ""),
+        }
+        return entry, idx, total, ""
+    return None, -1, total, "自动传送跳过：小号传送列表中没有部队房屋条目（不传送）"
+
+
 def format_aetherite_entry(entry):
     """把可见列表条目格式化为界面/日志文本。"""
     label = entry.get("label") or entry.get("name") or "?"

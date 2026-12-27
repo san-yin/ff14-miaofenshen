@@ -7,7 +7,7 @@ import os
 from keysync import api
 
 
-def _serve(tmp_path, status_provider=None, events_provider=None):
+def _serve(tmp_path, status_provider=None, events_provider=None, teleport_provider=None):
     info_path = tmp_path / "keysync_api.json"
     calls = {"status": 0, "events": []}
 
@@ -21,7 +21,8 @@ def _serve(tmp_path, status_provider=None, events_provider=None):
 
     server = api.LocalApiServer(
         status_provider or default_status, events_provider or default_events,
-        str(info_path), app_name="test", app_version="v0")
+        str(info_path), app_name="test", app_version="v0",
+        teleport_provider=teleport_provider)
     server.start()
     return server, info_path, calls
 
@@ -106,6 +107,55 @@ def test_status_and_events_endpoints(tmp_path):
         status, body, _ = _request(server, "/api/v1/events", token=server.token,
                                    extra_headers={"X-Keysync-Token": server.token})
         assert status == 200
+    finally:
+        server.stop()
+
+
+def test_teleport_endpoint_is_get_only_and_returns_detailed_shape(tmp_path):
+    calls = []
+    payload = {
+        "ok": True, "api_version": 1, "read_only": True, "telemetry_version": 1,
+        "phase": "navigating", "active": True,
+        "last_attempt": {"id": 7, "outcome": "running",
+                         "destination": {"label": "白银乡 部队房屋", "index_one_based": 2, "visible_total": 108}},
+        "ui_observation": {"menu_open": None, "selected_index": None, "confidence": "unknown"},
+    }
+
+    def teleport_provider():
+        calls.append(1)
+        return payload
+
+    server, _, _ = _serve(tmp_path, teleport_provider=teleport_provider)
+    try:
+        status, body, headers = _request(server, "/api/v1/teleport", token=server.token)
+        assert status == 200 and body == payload and calls == [1]
+        assert headers.get("Cache-Control") == "no-store"
+        # 鉴权仍沿用统一守卫
+        status, _, _ = _request(server, "/api/v1/teleport")
+        assert status == 401
+        # 即使路径存在也不接受写方法
+        for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+            status, body, _ = _request(server, "/api/v1/teleport", token=server.token, method=method)
+            assert status == 405 and body["ok"] is False, method
+    finally:
+        server.stop()
+
+
+def test_teleport_endpoint_unavailable_and_provider_failure(tmp_path):
+    server, _, _ = _serve(tmp_path)
+    try:
+        status, body, _ = _request(server, "/api/v1/teleport", token=server.token)
+        assert status == 503 and body["ok"] is False
+    finally:
+        server.stop()
+
+    def broken_teleport():
+        raise RuntimeError("boom-teleport")
+
+    server, _, _ = _serve(tmp_path, teleport_provider=broken_teleport)
+    try:
+        status, body, _ = _request(server, "/api/v1/teleport", token=server.token)
+        assert status == 500 and body["ok"] is False and "boom-teleport" in body["error"]
     finally:
         server.stop()
 

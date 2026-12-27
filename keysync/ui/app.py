@@ -18,6 +18,7 @@ from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STR
 from ..engine import SyncEngine
 from ..memory import AUTO_START_DELAY_MS
 from ..api import API_VERSION, LocalApiServer, filter_events
+from ..telemetry import unavailable_snapshot
 from .dialogs import KeySettingsDialog, TeleportSettingsDialog
 from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FOLLOW, UI_FOLLOW_BORDER, UI_FOLLOW_DARK, UI_FOLLOW_SOFT, UI_FOLLOW_SOFT_HOVER, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_CARD_TITLE, UI_FONT_MONO_SMALL, UI_FONT_SMALL, UI_FONT_TITLE, UI_INPUT_BG, UI_LOG_BG, UI_LOG_COUNT, UI_LOG_OK, UI_LOG_TEXT, UI_LOG_TS, UI_LOG_WARN, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_SURFACE_PRESSED, UI_TEXT, UI_TIP_BG, UI_TIP_BORDER, UI_WARN
 from .widgets import Card, Pill, ScrollFrame, Toggle, bind_accordion_header, bind_wraplength, copy_follow_macro, make_dialog_header, make_flat_button, make_focusable, populate_guide_text, set_pill, setup_ttk_styles
@@ -1259,7 +1260,7 @@ class App:
                     slot, hk_follow, hk_sync)
                 color = UI_FOLLOW
             elif self.engine.enabled and parked_n:
-                text = "当前：定点留守中（主控 %s，已冻结 %d 个跟随窗口） · %s 恢复同步 · %s 停止同步" % (
+                text = "当前：定点留守中（主控 %s，已留守 %d 个跟随窗口，仅冻结移动键） · %s 恢复完整同步 · %s 停止同步" % (
                     slot, parked_n, hk_park, hk_sync)
                 color = UI_FOLLOW
             elif self.engine.enabled:
@@ -1730,6 +1731,13 @@ class App:
 
     # ---------- 引擎启动与事件轮询 ----------
     def _start_engine(self):
+        try:
+            self.engine.ui_hwnd = int(self.root.wm_frame(), 16)
+        except Exception:
+            try:
+                self.engine.ui_hwnd = int(self.root.winfo_id())
+            except Exception:
+                self.engine.ui_hwnd = 0
         self.engine.set_side_sync(bool(self.side_var.get()))
         self.engine.set_mouse_sync(bool(self.mouse_var.get()))
         self.engine.start()
@@ -1792,7 +1800,8 @@ class App:
             info_path = os.path.join(app_dir(), "keysync_api.json")
             server = LocalApiServer(
                 self._api_status, self._api_events, info_path,
-                app_name=APP_NAME, app_version=APP_VERSION)
+                app_name=APP_NAME, app_version=APP_VERSION,
+                teleport_provider=self._api_teleport)
             server.start()
             self._api_server = server
             self._append_log("AI 维护接口已开启（只读、仅本机）：%s/ （端口与令牌见 %s）" % (
@@ -1828,6 +1837,33 @@ class App:
             calib_status = str(getattr(eng, "calib_status", "") or "")
             tp_enabled = bool(getattr(eng, "auto_teleport_enabled", False))
             tp_status = str(getattr(eng, "teleport_status", "") or "")
+            hold_targets = [int(h) for h in list(getattr(eng, "_teleport_hold", ()) or ())]
+            injected_clients = []
+            try:
+                for c in list(getattr(eng, "_clients", {}).values()):
+                    injected_clients.append({
+                        "hwnd": int(getattr(c, "hwnd", 0) or 0),
+                        "pid": int(getattr(c, "pid", 0) or 0),
+                        "role": str(getattr(c, "role", "") or ""),
+                        "rbutton_sent": bool(getattr(c, "rbutton_sent", False)),
+                        "iat_summary": [[str(n), int(cnt)] for n, cnt in (
+                            getattr(c, "iat_summary", []) or [])],
+                    })
+            except Exception:
+                injected_clients = []
+            try:
+                raw_th = getattr(eng, "_raw_thread", None)
+                raw_alive = bool(raw_th is not None and raw_th.is_alive())
+            except Exception:
+                raw_alive = False
+            input_state = {
+                "teleport_hold": hold_targets,
+                "injected_clients": injected_clients,
+                "raw_listener_alive": raw_alive,
+                "keyboard_hook": bool(getattr(eng, "_hhook", None)),
+                "mouse_hook": bool(getattr(eng, "_mouse_mhook", None)),
+                "watchdog": dict(getattr(eng, "watchdog_stats", {}) or {}),
+            }
         all_windows = []
         try:
             for hwnd, pid, title in enumerate_ffxiv_windows():
@@ -1865,6 +1901,7 @@ class App:
                 "calibrating_count": calibrating, "status": calib_status,
             },
             "auto_teleport": {"enabled": tp_enabled, "status": tp_status},
+            "input": input_state,
             "events": {
                 "last_seq": int(self._log_seq), "retained": len(records),
                 "oldest_seq": records[0].get("seq") if records else None,
@@ -1875,6 +1912,23 @@ class App:
     def _api_events(self, since, limit):
         result = filter_events(list(self._log_records), self._log_seq, since, limit)
         result["pid"] = os.getpid()
+        return result
+
+    def _api_teleport(self):
+        """供接口线程调用的只读传送遥测：不读游戏内存、不发送输入、不访问 Tk 对象。"""
+        at = getattr(self.engine, "auto_teleporter", None)
+        if at is not None and hasattr(at, "telemetry"):
+            body = at.telemetry()
+        else:
+            body = unavailable_snapshot()
+        result = {
+            "ok": True,
+            "api_version": API_VERSION,
+            "read_only": True,
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "pid": os.getpid(),
+        }
+        result.update(body)
         return result
 
     def _poll_events(self):

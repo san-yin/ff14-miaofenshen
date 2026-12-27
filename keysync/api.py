@@ -4,6 +4,7 @@
 
 - 启动方式：主程序带 ``--api`` 参数（默认关闭）。
 - 运行时信息（端口、令牌）由主程序写入 app 目录的 ``keysync_api.json``；该文件含密钥，勿提交/分享。
+- GET 端点：health / status / events / teleport；teleport 仅返回主程序已记录的遥测，不读取游戏内存或发送输入。
 - 本模块只读：没有控制/写入游戏、配置或进程的接口。后续若要加语义化控制，必须另行评审并显式开启。
 """
 import hmac
@@ -170,6 +171,18 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._send_json(200, body)
             return
+        if path == "/api/v1/teleport":
+            provider = getattr(self.server, "teleport_provider", None)
+            if provider is None:
+                self._send_json(503, {"ok": False, "error": "teleport telemetry unavailable"})
+                return
+            try:
+                body = provider()
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": "teleport provider failed: %s: %s" % (type(e).__name__, e)})
+                return
+            self._send_json(200, body)
+            return
         if path == "/api/v1/events":
             qs = parse_qs(parsed.query)
 
@@ -216,9 +229,10 @@ class LocalApiServer:
     """只读本机 HTTP 接口：绑定 127.0.0.1 随机端口，Bearer 令牌鉴权，GET only。"""
 
     def __init__(self, status_provider, events_provider, info_path, app_name="", app_version="",
-                 host=API_HOST, port=0, token=None):
+                 host=API_HOST, port=0, token=None, teleport_provider=None):
         self._status_provider = status_provider
         self._events_provider = events_provider
+        self._teleport_provider = teleport_provider
         self._token = token or secrets.token_urlsafe(32)
         self.host = host
         self.info_path = info_path
@@ -227,6 +241,7 @@ class LocalApiServer:
         self._httpd = _LocalHTTPServer((host, int(port)), _Handler)
         self._httpd.status_provider = status_provider
         self._httpd.events_provider = events_provider
+        self._httpd.teleport_provider = teleport_provider
         self._httpd.api_token = self._token
         self.port = int(self._httpd.server_address[1])
         self._started_at = iso_now()

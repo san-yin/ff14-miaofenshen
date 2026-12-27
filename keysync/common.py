@@ -353,6 +353,19 @@ user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
 user32.SystemParametersInfoW.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+try:
+    user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    user32.SwitchToThisWindow.restype = None
+except Exception:
+    pass
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
 kernel32.CreateMutexW.restype = ctypes.c_void_p
 
@@ -821,6 +834,54 @@ def release_window_mouse(hwnd):
             user32.PostMessageW(hwnd, 0x001C, 0, 0)  # WM_ACTIVATEAPP(FALSE)
     except Exception:
         pass
+
+
+def force_foreground_window(hwnd):
+    """把指定窗口强制切到前台（仅光标锁定应急恢复用），返回是否成功。"""
+    try:
+        hwnd = int(hwnd or 0)
+        if not hwnd or not user32.IsWindow(hwnd):
+            return False
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+        fg = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            try:
+                attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            except Exception:
+                attached = False
+        ok = False
+        try:
+            switch = getattr(user32, "SwitchToThisWindow", None)
+            if switch is not None:
+                try:
+                    switch(hwnd, True)
+                    ok = (user32.GetForegroundWindow() == hwnd)
+                except Exception:
+                    ok = False
+            if not ok:
+                try:
+                    user32.BringWindowToTop(hwnd)
+                except Exception:
+                    pass
+                try:
+                    user32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
+                ok = (user32.GetForegroundWindow() == hwnd)
+        finally:
+            if attached:
+                try:
+                    user32.AttachThreadInput(cur_tid, fg_tid, False)
+                except Exception:
+                    pass
+        return ok
+    except Exception:
+        return False
 
 
 def describe_hwnd(hwnd):

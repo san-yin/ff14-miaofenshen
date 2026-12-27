@@ -17,7 +17,7 @@
 | 同步引擎 / 跟随 / 定点留守 / 自动校准 / 自动传送 | `keysync/engine.py`、`tests/test_teleport.py`、`维护说明.txt` 三、七 | `python -m pytest tests/test_teleport.py -q` |
 | 主界面 / 弹窗 / 共用组件 / 主题 token | `docs/UI设计规范.md`、`keysync/ui/{theme,widgets,dialogs,app}.py` | 无 UI 自动化测试；按规范做界面与缩放自检 |
 | 独立检测脚本 | `鼠标卡死检测.py`（`import ffxiv_keysync as ks`） | 24 个属性不得缺失；见下“兼容层不可删” |
-| AI 维护接口（本机只读 API） | `docs/AI维护接口.md`、`keysync/api.py`、`keysync/ui/app.py`（`--api` 接入）、`tests/test_api.py` | `python -m pytest tests/test_api.py -q` |
+| AI 维护接口（本机只读 API） | `docs/AI维护接口.md`、`keysync/api.py`、`keysync/telemetry.py`、`tools/ai_teleport_probe.py`、`keysync/ui/app.py`（`--api` 接入）、`tests/test_api.py`、`tests/test_telemetry.py` | `python -m pytest tests/test_api.py tests/test_telemetry.py -q` |
 | 打包 / 发布 | `狒狒猫分身.spec`、`README.md`、`维护说明.txt` 六 | 见下“验证与打包” |
 | 版本记录 / 设计取舍 | `docs/版本历史.md` 只查相关版本；Wiki 按需 | — |
 
@@ -34,7 +34,7 @@
 
 ## 验证与打包
 ```powershell
-python -m pytest -q        # 纯逻辑测试、兼容层契约与接口测试，当前 74 项
+python -m pytest -q        # 纯逻辑测试、兼容层契约与接口测试，当前 123 项
 python -m compileall -q keysync ffxiv_keysync.py tests
 python -m pyflakes keysync tests
 ```
