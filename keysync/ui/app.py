@@ -13,15 +13,15 @@ import time
 import tkinter as tk
 from datetime import datetime
 
-from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_MACRO_TIP_NEXT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_G, app_dir, clear_window_layered_style, detect_dpi, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, guard_iconic_repaint_flash, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, suppress_iconic_repaint_flash, user32, vk_display_name
+from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_F10, VK_G, app_dir, clear_window_layered_style, detect_dpi, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, guard_iconic_repaint_flash, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, suppress_iconic_repaint_flash, user32, vk_display_name
 from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profiles, sanitize_teleport_unlocked, sanitize_ui_scale, sanitize_whitelist, save_config
 from ..engine import SyncEngine
 from ..memory import AUTO_START_DELAY_MS
 from ..api import API_VERSION, LocalApiServer, filter_events
 from ..telemetry import unavailable_snapshot
 from .dialogs import KeySettingsDialog, TeleportSettingsDialog
-from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FOLLOW, UI_FOLLOW_BORDER, UI_FOLLOW_DARK, UI_FOLLOW_SOFT, UI_FOLLOW_SOFT_HOVER, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_CARD_TITLE, UI_FONT_MONO_SMALL, UI_FONT_SMALL, UI_FONT_TITLE, UI_INPUT_BG, UI_LOG_BG, UI_LOG_COUNT, UI_LOG_OK, UI_LOG_TEXT, UI_LOG_TS, UI_LOG_WARN, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_SURFACE_PRESSED, UI_TEXT, UI_TIP_BG, UI_TIP_BORDER, UI_WARN
-from .widgets import Card, Pill, ScrollFrame, Toggle, bind_accordion_header, bind_wraplength, copy_follow_macro, make_dialog_header, make_flat_button, make_focusable, populate_guide_text, set_pill, setup_ttk_styles
+from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FOLLOW, UI_FOLLOW_BORDER, UI_FOLLOW_DARK, UI_FOLLOW_SOFT, UI_FOLLOW_SOFT_HOVER, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_MONO_SMALL, UI_FONT_SECTION_TITLE, UI_FONT_SMALL, UI_FONT_TITLE, UI_INPUT_BG, UI_LOG_BG, UI_LOG_COUNT, UI_LOG_OK, UI_LOG_TEXT, UI_LOG_TS, UI_LOG_WARN, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_SUCCESS_SOFT, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_PRESSED, UI_TEXT, UI_WARN
+from .widgets import Card, Pill, ScrollFrame, Toggle, bind_accordion_header, bind_wraplength, make_dialog_header, make_flat_button, make_focusable, make_info_block, populate_guide_text, set_pill, setup_ttk_styles
 
 
 _log_fp = None
@@ -85,8 +85,8 @@ class App:
         self.park_hotkey_vk = cfg.get("park_hotkey_vk", VK_G)
         self.follow_macro_mods = cfg["follow_macro_mods"]
         self.follow_macro_vk = cfg["follow_macro_vk"]
-        self.test_hotkey_mods = cfg.get("test_hotkey_mods", 0)
-        self.test_hotkey_vk = cfg.get("test_hotkey_vk", 0)
+        self.teleport_toggle_hotkey_mods = cfg.get("teleport_toggle_hotkey_mods", 0)
+        self.teleport_toggle_hotkey_vk = cfg.get("teleport_toggle_hotkey_vk", VK_F10)
         self.follow_whitelist = sanitize_whitelist(cfg.get("follow_whitelist", []))
         self.move_keys = sanitize_move_keys(cfg.get("move_keys", DEFAULT_MOVE_KEYS))
         self.ground_macros = sanitize_ground_macros(cfg.get("ground_macros", []))
@@ -96,6 +96,9 @@ class App:
         self.teleport_main_name = sanitize_character_name(cfg.get("teleport_main_name", ""))
         self.teleport_alt_name = sanitize_character_name(cfg.get("teleport_alt_name", ""))
         self.teleport_bidirectional = bool(cfg.get("teleport_bidirectional", False))
+        self.auto_accept_party_default = bool(cfg.get("auto_accept_party_invite", True))
+        self.auto_accept_teleport_default = bool(cfg.get("auto_accept_teleport_invite", True))
+        self.auto_accept_local_only_default = bool(cfg.get("auto_accept_teleport_local_only", False))
         self.teleport_profiles = sanitize_teleport_profiles(cfg.get("teleport_profiles", {}))
         if not self.teleport_profiles:
             legacy_unlocked = sanitize_teleport_unlocked(cfg.get("teleport_unlocked", []))
@@ -112,16 +115,12 @@ class App:
         self.auto_start_sync = bool(cfg.get("auto_start_sync", False))
         self._auto_started = False
         self._auto_start_job = None
-        self.follow_tip_dismissed = bool(cfg.get("follow_tip_dismissed", False))
-        self._tip_hidden_session = False
-        self._tip_shown = False
-        self._follow_tip_copied = False
         self.engine.set_hotkeys(
             self.hotkey_mods, self.hotkey_vk,
             self.follow_hotkey_mods, self.follow_hotkey_vk,
             self.follow_macro_mods, self.follow_macro_vk,
-            self.test_hotkey_mods, self.test_hotkey_vk,
             self.park_hotkey_mods, self.park_hotkey_vk,
+            self.teleport_toggle_hotkey_mods, self.teleport_toggle_hotkey_vk,
         )
         self.engine.set_follow_whitelist(self.follow_whitelist)
         self.engine.set_move_keys(self.move_keys)
@@ -133,6 +132,9 @@ class App:
             self.teleport_auto_default, self.teleport_mods, self.teleport_vk,
             self.teleport_profiles, self.teleport_main_name, self.teleport_alt_name,
             self.teleport_bidirectional)
+        self.engine.set_auto_accept(
+            self.auto_accept_party_default, self.auto_accept_teleport_default,
+            self.auto_accept_local_only_default)
 
         self.key_dialog = None
         self.teleport_dialog = None
@@ -149,8 +151,8 @@ class App:
         self._last_log_norm = None
         self._last_log_ts = 0.0
         self._log_collapsed = True
-        self._guide_open = False
-        self._adv_opt_open = False
+        self._section_open = {"log": False}
+        self._sections_wide = None
         self._compact_mode = False
         self._compact_labels = []
         self._full_req_h = scale_px(900)
@@ -169,16 +171,16 @@ class App:
         self.teleport_auto_var = tk.BooleanVar(value=self.teleport_auto_default)
         self.teleport_status_var = tk.StringVar(value="")
         self.teleport_summary_var = tk.StringVar(value="")
+        self.auto_accept_party_var = tk.BooleanVar(value=self.auto_accept_party_default)
+        self.auto_accept_teleport_var = tk.BooleanVar(value=self.auto_accept_teleport_default)
+        self.auto_accept_local_only_var = tk.BooleanVar(value=self.auto_accept_local_only_default)
+        self.invite_status_var = tk.StringVar(value="")
         self.verbose_var = tk.BooleanVar(value=False)
         self.last_sync_var = tk.StringVar(value="最近同步：暂无")
         self.window_count_var = tk.StringVar(value="已选窗口 0/0")
         self.wl_summary_var = tk.StringVar(value="")
         self.ground_summary_var = tk.StringVar(value="")
         self.state_hint_var = tk.StringVar(value="")
-        self.follow_tip_text_var = tk.StringVar(value="")
-        self.follow_tip_status_var = tk.StringVar(value="")
-        self.follow_tip_next_var = tk.StringVar(value="")
-        self.adv_opt_summary_var = tk.StringVar(value="")
         self.log_summary_var = tk.StringVar(value="最近：暂无日志")
         self._refresh_wl_summary()
         self._refresh_ground_summary()
@@ -355,8 +357,16 @@ class App:
 
     def _check_compact_by_height(self):
         self._compact_job = None
+        changed = False
+        try:
+            changed = bool(self._layout_sections())
+        except Exception:
+            changed = False
         try:
             if self.root.state() == "withdrawn":
+                return
+            if changed:
+                self._fit_window_to_content()
                 return
             h = self.root.winfo_height()
             if h <= 1:
@@ -383,18 +393,6 @@ class App:
         try:
             if hasattr(self, "log_text") and not self._log_collapsed:
                 self.log_text.configure(height=3 if compact else 5)
-        except Exception:
-            pass
-        if compact and self._guide_open:
-            self._guide_open = False
-            try:
-                self.guide_body.pack_forget()
-                self.guide_arrow.configure(text="▸")
-                self.guide_btn.configure(text="展开")
-            except Exception:
-                pass
-        try:
-            self._refresh_follow_tip()
         except Exception:
             pass
         try:
@@ -440,7 +438,6 @@ class App:
         self.logo_img = None
         self._compact_mode = False
         self._compact_labels = []
-        self._tip_shown = False
         self._pill_sig = None
         self._build_ui()
         self._refresh_pill()
@@ -524,7 +521,7 @@ class App:
             if narrow:
                 self._hdr_right.grid_configure(row=1, column=0, sticky="w", pady=(scale_px(8), 0))
             else:
-                self._hdr_right.grid_configure(row=0, column=1, sticky="ne", pady=0)
+                self._hdr_right.grid_configure(row=0, column=1, sticky="e", pady=0)
         except Exception:
             pass
 
@@ -581,17 +578,6 @@ class App:
         except Exception:
             pass
 
-    def _refresh_adv_opt_summary(self):
-        try:
-            gm_cnt = sum(1 for s in self.ground_macros if s.get("vk"))
-            gm = ("已配置 %d/%d" % (gm_cnt, GROUND_MACRO_SLOTS)) if gm_cnt else "未配置"
-            cal = "开" if self.calib_var.get() else "关"
-            tp = "开" if self.teleport_auto_var.get() else "关"
-            self.adv_opt_summary_var.set(
-                "场地宏：%s · 自动校准：%s · 自动传送：%s（实验）" % (gm, cal, tp))
-        except Exception:
-            pass
-
     def _layout_calib_controls(self, width=None):
         try:
             grid = getattr(self, "calib_grid", None)
@@ -618,20 +604,121 @@ class App:
         except Exception:
             pass
 
-    def _toggle_adv_options(self):
-        self._adv_opt_open = not self._adv_opt_open
+    def _toggle_section(self, key):
+        """收起/展开主窗口可折叠小节，并自动调整窗口高度不留白。"""
+        if key not in getattr(self, "_section_open", {}):
+            return
+        open_new = not self._section_open[key]
+        self._section_open[key] = open_new
+        if key == "log":
+            self._log_collapsed = not open_new
         try:
-            if self._adv_opt_open:
-                self.adv_opt_body.pack(fill="x", pady=(scale_px(2), 0))
-                self.adv_opt_arrow.configure(text="▾")
-            else:
-                self.adv_opt_body.pack_forget()
-                self.adv_opt_arrow.configure(text="▸")
+            body = getattr(self, "_section_bodies", {}).get(key)
+            btn = getattr(self, "_section_buttons", {}).get(key)
+            if body is not None:
+                if open_new:
+                    body.pack(fill="x", pady=(scale_px(6), 0))
+                else:
+                    body.pack_forget()
+            if btn is not None:
+                btn.configure(text="收起" if open_new else "展开")
+            if key == "log":
+                summary = getattr(self, "log_summary_lbl", None)
+                if open_new:
+                    if summary is not None:
+                        summary.pack_forget()
+                    if hasattr(self, "log_text"):
+                        self.log_text.configure(height=3 if self._compact_mode else 5)
+                else:
+                    if summary is not None and summary.winfo_manager() != "pack":
+                        summary.pack(anchor="w", pady=(scale_px(1), 0))
+                    self._layout_log_summary()
+        except Exception:
+            pass
+        self._after_section_toggle()
+
+    def _after_section_toggle(self):
+        try:
             self.scroll.body.update_idletasks()
             self.scroll._on_body_configure()
             self._layout_calib_controls()
         except Exception:
             pass
+        self._fit_window_to_content()
+
+    def _fit_window_to_content(self):
+        """按内容高度调整窗口（保持宽度/位置，不超出工作区）；同步紧凑模式，避免收起/展开后留白。"""
+        try:
+            if self.root.state() == "withdrawn":
+                return
+            wa = get_work_area()
+            if wa:
+                _wa_x, wa_y, _wa_r, wa_b = wa
+                wa_h = wa_b - wa_y
+            else:
+                wa_y = 0
+                wa_h = self.root.winfo_screenheight()
+            margin_h = scale_px(40)
+            max_h = max(scale_px(420), wa_h - margin_h)
+            fixed = getattr(self, "_fixed_top", None)
+            body = getattr(self, "scroll", None)
+            self.root.update_idletasks()
+            fh = fixed.winfo_reqheight() if fixed is not None else 0
+            bh = body.body.winfo_reqheight() if body is not None else 0
+            req = fh + bh
+            target_h = min(max(req + scale_px(6), self._min_h), max_h)
+            # 保持当前紧凑模式不因自动拉伸来回切换；窗口被手动拉矮时才由 _check_compact_by_height 接管
+            self._full_req_h = min(req, target_h)
+            w = max(self.root.winfo_width(), self._min_w)
+            x = self.root.winfo_x()
+            y = self.root.winfo_y()
+            if y + target_h > wa_y + wa_h - scale_px(8):
+                y = max(wa_y, wa_y + wa_h - scale_px(8) - target_h)
+            self.root.geometry("%dx%d+%d+%d" % (w, target_h, x, y))
+            self.root.update_idletasks()
+            try:
+                if body is not None:
+                    body._on_body_configure()
+            except Exception:
+                pass
+            try:
+                self._layout_calib_controls()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _layout_sections(self, width=None):
+        """主窗口小节排布：始终单列纵向排列（不并排）。返回是否切换了排布（这里恒为 False）。"""
+        try:
+            grid = getattr(self, "_sections_grid", None)
+            sections = getattr(self, "_section_cards", None)
+            if grid is None or not sections:
+                return False
+            if getattr(self, "_sections_wide", None) is False:
+                return False
+            self._sections_wide = False
+            for name in ("_sections_left", "_sections_right"):
+                col = getattr(self, name, None)
+                if col is not None:
+                    try:
+                        col.destroy()
+                    except Exception:
+                        pass
+                setattr(self, name, None)
+            for card in sections:
+                try:
+                    card.grid_forget()
+                    card.pack_forget()
+                except Exception:
+                    pass
+            grid.grid_columnconfigure(0, weight=1)
+            grid.grid_columnconfigure(1, weight=0)
+            for card in sections:
+                card.pack(fill="x", pady=(0, scale_px(4)))
+            return True
+        except Exception:
+            return False
 
     # ---------- 界面搭建 ----------
     def _build_ui(self):
@@ -674,16 +761,16 @@ class App:
         self.admin_pill = Pill(title_row, bg=UI_CARD, font=UI_FONT_SMALL, height=22)
         self.admin_pill.pack(side="left")
         right = tk.Frame(hdr, bg=UI_CARD)
-        right.grid(row=0, column=1, sticky="ne")
+        right.grid(row=0, column=1, sticky="e")
         self._hdr_right = right
-        key_btn = make_flat_button(right, "⚙ 键位设置", lambda: self._open_key_settings("basic"),
-                                   "secondary", font=(UI_FONT, 9, "bold"), padx=10, pady=5)
+        key_btn = make_flat_button(right, "⚙ 设置", self._open_settings,
+                                   "secondary", font=UI_FONT_SMALL, padx=10, pady=5)
         key_btn.pack(side="left", padx=(0, scale_px(6)))
         self._make_focusable(key_btn)
-        guide_btn = make_flat_button(right, "? 使用说明", self._show_guide, "ghost",
+        guide_btn = make_flat_button(right, "? 使用说明", self._show_guide, "secondary",
                                      font=UI_FONT_SMALL, padx=10, pady=5)
         guide_btn.pack(side="left", padx=(0, scale_px(6)))
-        self._make_focusable(guide_btn, base_bg=UI_CARD)
+        self._make_focusable(guide_btn)
         self.scale_btn = make_flat_button(
             right, "缩放 %d%% ↻" % int(round(get_ui_scale() * 100)), self._cycle_ui_scale, "secondary",
             font=UI_FONT_SMALL, padx=10, pady=5)
@@ -710,14 +797,10 @@ class App:
                                            font=(UI_FONT, 12, "bold"), padx=22, pady=9)
         self.toggle_btn.grid(row=0, column=0, sticky="w")
         self._make_focusable(self.toggle_btn, base_bg=UI_PRIMARY, focus_color=UI_PRIMARY_DARK)
-        self.follow_btn = make_flat_button(row, self._follow_btn_text(), self._toggle_follow, "secondary",
-                                           font=(UI_FONT, 11, "bold"), padx=16, pady=9)
-        self.follow_btn.grid(row=0, column=1, sticky="w", padx=(scale_px(8), 0))
-        self._make_focusable(self.follow_btn)
-        self.btn_test = make_flat_button(row, "发送测试键 F1", self.engine.test_key, "secondary",
-                                         font=UI_FONT_BODY, padx=14, pady=9)
-        self.btn_test.grid(row=0, column=2, sticky="w", padx=(scale_px(8), 0))
-        self._make_focusable(self.btn_test)
+        self.teleport_btn = make_flat_button(row, self._teleport_btn_text(), self._toggle_teleport_quick,
+                                             "secondary", font=(UI_FONT, 11, "bold"), padx=16, pady=9)
+        self.teleport_btn.grid(row=0, column=1, sticky="w", padx=(scale_px(8), 0))
+        self._make_focusable(self.teleport_btn)
         meta = tk.Frame(act_card.body, bg=UI_CARD)
         meta.pack(fill="x", pady=(scale_px(8), 0))
         self.last_sync_lbl = tk.Label(meta, textvariable=self.last_sync_var, bg=UI_CARD, fg=UI_MUTED,
@@ -739,71 +822,6 @@ class App:
         self.scroll.pack(fill="both", expand=True)
         container = self.scroll.body
 
-        # ---------- 跟随模式引导条（首次启动/未同步时显示，可关闭） ----------
-        self.follow_tip_card = Card(container, pady=9, padx=16, bg=UI_TIP_BG, border=UI_TIP_BORDER)
-        tip = self.follow_tip_card.body
-        tip_top = tk.Frame(tip, bg=UI_TIP_BG)
-        tip_top.pack(fill="x")
-        tip_icon = tk.Label(tip_top, text="ⓘ", bg=UI_TIP_BG, fg=UI_MUTED,
-                            font=(UI_FONT, 11, "bold"))
-        tip_icon.pack(side="left", padx=(0, scale_px(6)), anchor="n", pady=(scale_px(1), 0))
-        tip_mid = tk.Frame(tip_top, bg=UI_TIP_BG)
-        tip_mid.pack(side="left", fill="x", expand=True)
-        tk.Label(tip_mid, text="跟随模式引导", bg=UI_TIP_BG, fg=UI_TEXT,
-                 font=(UI_FONT, 10, "bold")).pack(anchor="w")
-        tip_wrap_init = scale_px(300)
-        tip_text_lbl = tk.Label(tip_mid, textvariable=self.follow_tip_text_var, bg=UI_TIP_BG, fg=UI_TEXT,
-                                font=(UI_FONT, 9), justify="left", anchor="w",
-                                wraplength=tip_wrap_init)
-        tip_text_lbl.pack(fill="x", anchor="w", pady=(scale_px(1), 0))
-        bind_wraplength(tip_text_lbl, tip, margin=36, initial=tip_wrap_init, cap_container=tip, cap_margin=36)
-        tip_status_lbl = tk.Label(tip_mid, textvariable=self.follow_tip_status_var, bg=UI_TIP_BG,
-                                  fg=UI_TEXT, font=(UI_FONT, 9, "bold"), justify="left", anchor="w",
-                                  wraplength=tip_wrap_init)
-        tip_status_lbl.pack(fill="x", anchor="w", pady=(scale_px(4), 0))
-        bind_wraplength(tip_status_lbl, tip, margin=36, initial=tip_wrap_init, cap_container=tip, cap_margin=36)
-        tip_next_lbl = tk.Label(tip_mid, textvariable=self.follow_tip_next_var, bg=UI_TIP_BG,
-                                fg=UI_TEXT, font=(UI_FONT, 9, "bold"), justify="left", anchor="w",
-                                wraplength=tip_wrap_init)
-        bind_wraplength(tip_next_lbl, tip, margin=36, initial=tip_wrap_init, cap_container=tip, cap_margin=36)
-        self.follow_tip_text_lbl = tip_text_lbl
-        self.follow_tip_status_lbl = tip_status_lbl
-        self.follow_tip_next_lbl = tip_next_lbl
-        tip_btns = tk.Frame(tip, bg=UI_TIP_BG)
-        tip_btns.pack(fill="x", pady=(scale_px(6), 0))
-        self.follow_copy_btn = tk.Button(
-            tip_btns, text="复制跟随宏", command=self._copy_follow_macro_from_tip,
-            font=UI_FONT_SMALL, bg=UI_INPUT_BG, fg=UI_PRIMARY, activebackground=UI_SURFACE_HOVER,
-            activeforeground=UI_PRIMARY, relief="flat", bd=0, highlightthickness=1,
-            highlightbackground=UI_TIP_BORDER, highlightcolor=UI_PRIMARY,
-            padx=scale_px(10), pady=scale_px(4), cursor="hand2", takefocus=1)
-        self.follow_copy_btn.grid(row=0, column=0, sticky="w", padx=(0, scale_px(4)))
-        self.follow_settings_btn = tk.Button(
-            tip_btns, text="打开键位设置", command=lambda: self._open_key_settings("basic"),
-            font=UI_FONT_SMALL, bg=UI_INPUT_BG, fg=UI_PRIMARY, activebackground=UI_SURFACE_HOVER,
-            activeforeground=UI_PRIMARY, relief="flat", bd=0, highlightthickness=1,
-            highlightbackground=UI_TIP_BORDER, highlightcolor=UI_PRIMARY,
-            padx=scale_px(10), pady=scale_px(4), cursor="hand2", takefocus=1)
-        self.follow_settings_btn.grid(row=0, column=1, sticky="w", padx=(0, scale_px(4)))
-        tk.Button(tip_btns, text="知道了", command=lambda: self._dismiss_follow_tip(False),
-                  font=UI_FONT_SMALL, bg=UI_INPUT_BG, fg=UI_TEXT, activebackground=UI_SURFACE_HOVER,
-                  activeforeground=UI_TEXT, relief="flat", bd=0, highlightthickness=1,
-                  highlightbackground=UI_TIP_BORDER, highlightcolor=UI_PRIMARY,
-                  padx=scale_px(10), pady=scale_px(4), cursor="hand2", takefocus=1).grid(
-                      row=0, column=2, sticky="w", padx=(0, scale_px(4)))
-        tk.Button(tip_btns, text="不再提示", command=lambda: self._dismiss_follow_tip(True),
-                  font=UI_FONT_SMALL, bg=UI_TIP_BG, fg=UI_PRIMARY, activebackground=UI_PRIMARY_SOFT_HOVER,
-                  activeforeground=UI_PRIMARY, relief="flat", bd=0, highlightthickness=0,
-                  padx=scale_px(8), pady=scale_px(4), cursor="hand2", takefocus=1).grid(
-                      row=0, column=3, sticky="w")
-
-        for _b in tip_btns.winfo_children():
-            try:
-                base = UI_TIP_BG if _b.cget("bg") == UI_TIP_BG else UI_TIP_BORDER
-                self._make_focusable(_b, base_bg=base)
-            except Exception:
-                pass
-
         # ---------- 窗口选择 ----------
         win_card = Card(container, padx=16, pady=9)
         win_card.pack(fill="x", padx=scale_px(16), pady=scale_px(6))
@@ -811,7 +829,7 @@ class App:
         win_hdr = tk.Frame(win_card.body, bg=UI_CARD)
         win_hdr.pack(fill="x")
         tk.Label(win_hdr, text="窗口选择", bg=UI_CARD, fg=UI_TEXT,
-                 font=UI_FONT_CARD_TITLE).pack(side="left")
+                 font=UI_FONT_SECTION_TITLE).pack(side="left")
         refresh_btn = make_flat_button(win_hdr, "↻ 刷新窗口", self._manual_refresh_windows, "ghost",
                                        font=UI_FONT_SMALL, padx=8, pady=3)
         refresh_btn.pack(side="right")
@@ -827,224 +845,106 @@ class App:
         self.win_container = tk.Frame(win_card.body, bg=UI_CARD)
         self.win_container.pack(fill="x")
 
-        # ---------- 同步选项 ----------
-        opt_card = Card(container, padx=16, pady=10)
-        opt_card.pack(fill="x", padx=scale_px(16), pady=scale_px(6))
-        self.opt_card = opt_card
-        tk.Label(opt_card.body, text="同步选项", bg=UI_CARD, fg=UI_TEXT,
-                 font=UI_FONT_CARD_TITLE).pack(anchor="w", pady=(0, scale_px(2)))
 
-        def _divider(parent):
-            tk.Frame(parent, bg=UI_BORDER, height=1).pack(fill="x", pady=scale_px(6))
+        # ---------- 可折叠小节 ----------
+        if not hasattr(self, "_section_open"):
+            self._section_open = {}
+        for _k, _v in (("log", False),):
+            self._section_open.setdefault(_k, _v)
+        self._section_bodies = {}
+        self._section_buttons = {}
+        self._section_headers = {}
+        self._section_title_labels = {}
+        self._section_sub_labels = {}
+        self._section_cards = []
 
-        def option_row(parent, title, sub=None, sub_var=None, var=None, link_text=None,
-                       link_cmd=None, tag=None, click_cmd=None, compact_sub=True):
-            r = tk.Frame(parent, bg=UI_CARD)
-            r.pack(fill="x", pady=scale_px(3))
-            r.grid_columnconfigure(0, weight=1)
-            r.grid_columnconfigure(1, weight=0, minsize=scale_px(64))
-            t = tk.Frame(r, bg=UI_CARD)
-            t.grid(row=0, column=0, sticky="w")
-            trow = tk.Frame(t, bg=UI_CARD)
-            trow.pack(anchor="w")
-            title_lbl = tk.Label(trow, text=title, bg=UI_CARD, fg=UI_TEXT, font=UI_FONT_BODY)
+        self._sections_grid = tk.Frame(container, bg=UI_BG)
+        self._sections_grid.pack(fill="x", padx=scale_px(16), pady=0)
+        self._sections_grid.bind("<Configure>", lambda e: self._layout_sections(e.width))
+
+        def make_section(key, title, tag=None, sub=None, sub_var=None, right_var=None, build_extra=None):
+            card = Card(self._sections_grid, padx=16, pady=8)
+            body = tk.Frame(card.body, bg=UI_CARD)
+            hdr = tk.Frame(card.body, bg=UI_CARD)
+            hdr.pack(fill="x")
+            hdr.grid_columnconfigure(0, weight=1)
+            left = tk.Frame(hdr, bg=UI_CARD)
+            left.grid(row=0, column=0, sticky="w")
+            title_row = tk.Frame(left, bg=UI_CARD)
+            title_row.pack(anchor="w")
+            title_lbl = tk.Label(title_row, text=title, bg=UI_CARD, fg=UI_TEXT,
+                                 font=UI_FONT_SECTION_TITLE)
             title_lbl.pack(side="left")
+            tag_lbl = None
             if tag:
-                tk.Label(trow, text=tag, bg=UI_SURFACE_PRESSED, fg=UI_TEXT, font=UI_FONT_SMALL,
-                         padx=scale_px(5)).pack(side="left", padx=(scale_px(6), 0))
+                tag_lbl = tk.Label(title_row, text=tag, bg=UI_SURFACE_PRESSED, fg=UI_TEXT,
+                                   font=UI_FONT_SMALL, padx=scale_px(5))
+                tag_lbl.pack(side="left", padx=(scale_px(6), 0))
             sub_lbl = None
             if sub is not None or sub_var is not None:
                 kw = {"textvariable": sub_var} if sub_var is not None else {"text": sub}
-                sub_lbl = tk.Label(t, bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
+                sub_lbl = tk.Label(left, bg=UI_CARD, fg=UI_MUTED_STRONG, font=UI_FONT_SMALL,
                                    justify="left", anchor="w", **kw)
                 sub_lbl.pack(anchor="w", pady=(scale_px(1), 0))
-                bind_wraplength(sub_lbl, r, margin=88)
-                if compact_sub:
-                    self._compact_labels.append((sub_lbl, {"anchor": "w"}))
-            if var is not None:
-                Toggle(r, var, bg=UI_CARD).grid(row=0, column=1, sticky="e")
-            elif link_text is not None:
-                btn = make_flat_button(r, link_text, link_cmd, "ghost",
-                                       font=UI_FONT_SMALL, padx=8, pady=4)
-                btn.grid(row=0, column=1, sticky="e")
-                self._make_focusable(btn, base_bg=UI_CARD)
-            if click_cmd is not None:
-                for w in (r, t, trow, title_lbl, sub_lbl):
-                    if w is not None:
-                        try:
-                            w.configure(cursor="hand2")
-                            w.bind("<Button-1>", lambda e, fn=click_cmd: fn())
-                        except Exception:
-                            pass
-            return r
-
-        def section_title(parent, title, sub=None, right_var=None):
-            h = tk.Frame(parent, bg=UI_CARD)
-            h.pack(fill="x", pady=(scale_px(3), scale_px(1)))
-            h.grid_columnconfigure(0, weight=1)
-            h.grid_columnconfigure(1, weight=0, minsize=scale_px(64))
-            left_f = tk.Frame(h, bg=UI_CARD)
-            left_f.grid(row=0, column=0, sticky="w")
-            tk.Label(left_f, text=title, bg=UI_CARD, fg=UI_TEXT,
-                     font=UI_FONT_CARD_TITLE).pack(side="left")
-            if sub:
-                sl = tk.Label(left_f, text=sub, bg=UI_CARD, fg=UI_MUTED,
-                              font=UI_FONT_SMALL, justify="left", anchor="w")
-                sl.pack(side="left", padx=(scale_px(8), 0))
-                bind_wraplength(sl, h, margin=84)
-                self._compact_labels.append((sl, {"side": "left", "padx": (scale_px(8), 0)}))
+                bind_wraplength(sub_lbl, card.body, margin=8)
+            col = 1
             if right_var is not None:
-                Toggle(h, right_var, bg=UI_CARD).grid(row=0, column=1, sticky="e")
-            return h, left_f
+                Toggle(hdr, right_var, bg=UI_CARD).grid(
+                    row=0, column=1, sticky="e", padx=(scale_px(6), scale_px(8)))
+                col = 2
+            if build_extra is not None:
+                col = build_extra(hdr, col)
+            btn = make_flat_button(hdr, "收起" if self._section_open.get(key) else "展开",
+                                   lambda k=key: self._toggle_section(k), "ghost",
+                                   font=UI_FONT_SMALL, padx=8, pady=3)
+            btn.grid(row=0, column=col, sticky="e")
+            self._make_focusable(btn, base_bg=UI_CARD)
+            hdr_widgets = [hdr, left, title_row, title_lbl]
+            if tag_lbl is not None:
+                hdr_widgets.append(tag_lbl)
+            if sub_lbl is not None:
+                hdr_widgets.append(sub_lbl)
+            bind_accordion_header(hdr, hdr_widgets, None, lambda k=key: self._toggle_section(k))
+            self._section_bodies[key] = body
+            self._section_buttons[key] = btn
+            self._section_headers[key] = hdr
+            self._section_title_labels[key] = title_lbl
+            self._section_sub_labels[key] = sub_lbl
+            self._section_cards.append(card)
+            if self._section_open.get(key):
+                body.pack(fill="x", pady=(scale_px(6), 0))
+            return card, body
 
-        option_row(opt_card.body, "同步鼠标侧键", "按键 4 / 5 · 需在游戏内绑定为快捷键", var=self.side_var)
-        option_row(opt_card.body, "同步鼠标视角与滚轮", "右键拖动转镜头 · 滚轮缩放", var=self.mouse_var)
-        option_row(opt_card.body, "启动时自动开始同步（延迟 5 秒）",
-                   "默认关闭；开启后识别到 2 个 FF14 窗口再等约 5 秒自动开启，期间可随时手动开始或停止",
-                   var=self.auto_start_var)
-        opt_info_wrap = tk.Frame(opt_card.body, bg=UI_CARD)
-        opt_info_wrap.pack(fill="x")
-        opt_info = tk.Label(opt_info_wrap, text="ⓘ 开始前请将两个窗口镜头朝向对齐一致",
-                            bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL)
-        opt_info.pack(anchor="w")
-        self._compact_labels.append((opt_info, {"anchor": "w"}))
-        _divider(opt_card.body)
-        section_title(opt_card.body, "跟随模式相关", "主号前台操作，小号执行跟随宏与移动键")
-        option_row(opt_card.body, "跟随中按技能等按键自动切回同步",
-                   "移动键、空格与放行单键除外；纯修饰键不触发", var=self.auto_resume_var)
-        option_row(opt_card.body, "跟随放行单键", sub_var=self.wl_summary_var,
-                   link_text="设置 ›", link_cmd=lambda: self._open_key_settings("whitelist"),
-                   click_cmd=lambda: self._open_key_settings("whitelist"), compact_sub=False)
-        _divider(opt_card.body)
+        # 6) 运行日志（默认收起为单行摘要）
+        def _build_log_extra(hdr, col):
+            actions = tk.Frame(hdr, bg=UI_CARD)
+            actions.grid(row=0, column=col, sticky="e", padx=(scale_px(6), scale_px(8)))
+            self._log_actions = actions
+            vf = tk.Frame(actions, bg=UI_CARD)
+            vf.pack(side="left", padx=(0, scale_px(12)))
+            tk.Label(vf, text="详细日志", bg=UI_CARD, fg=UI_MUTED,
+                     font=UI_FONT_SMALL).pack(side="left", padx=(0, scale_px(4)))
+            Toggle(vf, self.verbose_var, bg=UI_CARD, width=34, height=18).pack(side="left")
+            for _txt, _cmd in (("清空", self._clear_logs), ("复制", self._copy_logs)):
+                b = make_flat_button(actions, _txt, _cmd, "ghost",
+                                     font=UI_FONT_SMALL, padx=10, pady=3)
+                b.pack(side="left", padx=(0, scale_px(2)))
+                self._make_focusable(b, base_bg=UI_CARD)
+            return col + 1
 
-        # ---------- 进阶功能（默认收起，渐进披露） ----------
-        adv_hdr = tk.Frame(opt_card.body, bg=UI_CARD, cursor="hand2", takefocus=1,
-                           highlightthickness=2, highlightbackground=UI_CARD, highlightcolor=UI_PRIMARY,
-                           padx=scale_px(4), pady=scale_px(4))
-        adv_hdr.pack(fill="x")
-        self.adv_opt_arrow = tk.Label(adv_hdr, text="▾" if self._adv_opt_open else "▸",
-                                      bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_CARD_TITLE,
-                                      cursor="hand2")
-        self.adv_opt_arrow.pack(side="left")
-        adv_title = tk.Label(adv_hdr, text="进阶功能", bg=UI_CARD, fg=UI_TEXT,
-                             font=UI_FONT_CARD_TITLE, cursor="hand2")
-        adv_title.pack(side="left", padx=(scale_px(6), scale_px(10)))
-        adv_sum = tk.Label(adv_hdr, textvariable=self.adv_opt_summary_var, bg=UI_CARD, fg=UI_MUTED,
-                           font=UI_FONT_SMALL, justify="left", anchor="w", cursor="hand2")
-        adv_sum.pack(side="left", fill="x", expand=True)
-        bind_wraplength(adv_sum, opt_card.body, margin=96)
-        self._adv_opt_hdr_widgets = (adv_hdr, self.adv_opt_arrow, adv_title, adv_sum)
-        bind_accordion_header(adv_hdr, self._adv_opt_hdr_widgets, self.adv_opt_arrow,
-                              self._toggle_adv_options)
-
-        self.adv_opt_body = tk.Frame(opt_card.body, bg=UI_CARD)
-        if self._adv_opt_open:
-            self.adv_opt_body.pack(fill="x", pady=(scale_px(2), 0))
-
-        option_row(self.adv_opt_body, "场地技能宏", sub_var=self.ground_summary_var,
-                   link_text="设置 ›", link_cmd=lambda: self._open_key_settings("ground"),
-                   click_cmd=lambda: self._open_key_settings("ground"), compact_sub=False)
-        _divider(self.adv_opt_body)
-
-        section_title(self.adv_opt_body, "自动校准（坐标纠偏）", right_var=self.calib_var)
-        cl_sub = tk.Label(self.adv_opt_body,
-                          text="只读游戏内存获取坐标；偏差超阈值时短暂接管跟随者走位，回到阈值内自动交还",
-                          bg=UI_CARD, fg=UI_MUTED_STRONG, font=UI_FONT_SMALL, justify="left", anchor="w")
-        cl_sub.pack(anchor="w", pady=(scale_px(1), scale_px(4)))
-        bind_wraplength(cl_sub, self.adv_opt_body, margin=8)
-        self.calib_grid = tk.Frame(self.adv_opt_body, bg=UI_CARD)
-        self.calib_grid.pack(fill="x", pady=(scale_px(2), 0))
-        self.calib_grid.bind("<Configure>", lambda e: self._layout_calib_controls(e.width))
-        self.calib_left = tk.Frame(self.calib_grid, bg=UI_CARD)
-        tk.Label(self.calib_left, text="偏差阈值", bg=UI_CARD, fg=UI_MUTED_STRONG,
-                 font=UI_FONT_BODY).pack(side="left")
-        cl_dev = ttk.Spinbox(self.calib_left, from_=1.5, to=10.0, increment=0.5, width=5,
-                             textvariable=self.calib_dev_var, font=UI_FONT_BODY,
-                             style="Main.TSpinbox", command=self._apply_calib)
-        cl_dev.pack(side="left", padx=(scale_px(6), scale_px(3)))
-        cl_dev.bind("<FocusOut>", lambda e: self._apply_calib())
-        tk.Label(self.calib_left, text="码", bg=UI_CARD, fg=UI_MUTED_STRONG,
-                 font=UI_FONT_SMALL).pack(side="left")
-        self.calib_right = tk.Frame(self.calib_grid, bg=UI_CARD)
-        tk.Label(self.calib_right, text="距离策略", bg=UI_CARD, fg=UI_MUTED_STRONG,
-                 font=UI_FONT_BODY).pack(side="left")
-        cl_combo = ttk.Combobox(self.calib_right, textvariable=self.calib_strategy_var, width=18,
-                                state="readonly", font=UI_FONT_BODY, style="Main.TCombobox",
-                                values=tuple(CALIB_STRATEGY_LABELS.values()))
-        cl_combo.pack(side="left", padx=(scale_px(6), 0))
-        cl_combo.bind("<<ComboboxSelected>>", lambda e: self._apply_calib())
-        self.calib_state_lbl = tk.Label(self.adv_opt_body, textvariable=self.calib_status_var,
-                                        bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
-                                        justify="left", anchor="w")
-        bind_wraplength(self.calib_state_lbl, self.adv_opt_body, margin=8)
-        self._sync_optional_status_label(self.calib_state_lbl, self.calib_status_var)
-        _divider(self.adv_opt_body)
-
-        tp_hdr = tk.Frame(self.adv_opt_body, bg=UI_CARD)
-        tp_hdr.pack(fill="x", pady=(scale_px(3), scale_px(1)))
-        tp_hdr.grid_columnconfigure(0, weight=1)
-        tp_hdr.grid_columnconfigure(1, weight=0, minsize=scale_px(64))
-        tp_left = tk.Frame(tp_hdr, bg=UI_CARD)
-        tp_left.grid(row=0, column=0, sticky="w")
-        tk.Label(tp_left, text="自动传送（跨图）", bg=UI_CARD, fg=UI_TEXT,
-                 font=UI_FONT_CARD_TITLE).pack(side="left")
-        tk.Label(tp_left, text="实验", bg=UI_SURFACE_PRESSED, fg=UI_TEXT, font=UI_FONT_SMALL,
-                 padx=scale_px(5)).pack(side="left", padx=(scale_px(6), 0))
-        Toggle(tp_hdr, self.teleport_auto_var, bg=UI_CARD).grid(
-            row=0, column=1, sticky="e")
-        tp_sub = tk.Label(self.adv_opt_body,
-                          text="检测到主号与小号不同地图时，自动暂停转发、打开传送界面选点并落地校验后恢复同步；需先配置角色与传送菜单键",
-                          bg=UI_CARD, fg=UI_MUTED_STRONG, font=UI_FONT_SMALL, justify="left", anchor="w")
-        tp_sub.pack(anchor="w", pady=(scale_px(1), scale_px(3)))
-        bind_wraplength(tp_sub, self.adv_opt_body, margin=8)
-        option_row(self.adv_opt_body, "传送角色与目标设置", sub_var=self.teleport_summary_var,
-                   link_text="设置 ›", link_cmd=self._open_teleport_settings,
-                   click_cmd=self._open_teleport_settings, compact_sub=False)
-        self.teleport_state_lbl = tk.Label(self.adv_opt_body, textvariable=self.teleport_status_var,
-                                           bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
-                                           justify="left", anchor="w")
-        bind_wraplength(self.teleport_state_lbl, self.adv_opt_body, margin=8)
-        self._sync_optional_status_label(self.teleport_state_lbl, self.teleport_status_var)
-        self._refresh_adv_opt_summary()
-
-        # ---------- 运行日志（默认收起为单行摘要） ----------
-        log_card = Card(container, padx=16, pady=9)
-        log_card.pack(fill="x", padx=scale_px(16), pady=scale_px(6))
+        log_card, log_body = make_section("log", "运行日志", sub_var=self.log_summary_var,
+                                          build_extra=_build_log_extra)
         self.log_card = log_card
-        log_hdr = tk.Frame(log_card.body, bg=UI_CARD)
-        log_hdr.pack(fill="x")
-        log_actions = tk.Frame(log_hdr, bg=UI_CARD)
-        log_actions.pack(side="right")
-        self._log_hdr = log_hdr
-        self._log_actions = log_actions
-        log_left = tk.Frame(log_hdr, bg=UI_CARD)
-        log_left.pack(side="left", fill="x", expand=True)
-        self.log_title_lbl = tk.Label(log_left, text="运行日志", bg=UI_CARD, fg=UI_TEXT,
-                                      font=UI_FONT_CARD_TITLE)
-        self.log_title_lbl.pack(side="left")
-        vf = tk.Frame(log_actions, bg=UI_CARD)
-        vf.pack(side="left", padx=(0, scale_px(12)))
-        tk.Label(vf, text="详细日志", bg=UI_CARD, fg=UI_MUTED,
-                 font=UI_FONT_SMALL).pack(side="left", padx=(0, scale_px(4)))
-        Toggle(vf, self.verbose_var, bg=UI_CARD, width=34, height=18).pack(side="left")
-        for _txt, _cmd in (("清空", self._clear_logs), ("复制", self._copy_logs)):
-            b = make_flat_button(log_actions, _txt, _cmd, "ghost",
-                                 font=UI_FONT_SMALL, padx=10, pady=3)
-            b.pack(side="left", padx=(0, scale_px(2)))
-            self._make_focusable(b, base_bg=UI_CARD)
-        self.btn_log_toggle = make_flat_button(log_actions, "展开", self._toggle_log_panel, "ghost",
-                                               font=UI_FONT_SMALL, padx=10, pady=3)
-        self.btn_log_toggle.pack(side="left")
-        self._make_focusable(self.btn_log_toggle, base_bg=UI_CARD)
-        self.log_summary_lbl = tk.Label(log_left, textvariable=self.log_summary_var,
-                                        bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
-                                        justify="left", anchor="w")
+        self._log_hdr = self._section_headers["log"]
+        self.log_title_lbl = self._section_title_labels["log"]
+        self.log_summary_lbl = self._section_sub_labels["log"]
+        self.btn_log_toggle = self._section_buttons["log"]
         try:
-            log_hdr.bind("<Configure>", lambda e: self._layout_log_summary(), add="+")
+            self._log_hdr.bind("<Configure>", lambda e: self._layout_log_summary(), add="+")
         except Exception:
             pass
         self.log_text = tk.Text(
-            log_card.body, height=5, bg=UI_LOG_BG, fg=UI_LOG_TEXT, insertbackground=UI_LOG_TEXT,
+            log_body, height=10, bg=UI_LOG_BG, fg=UI_LOG_TEXT, insertbackground=UI_LOG_TEXT,
             relief="flat", bd=0, highlightthickness=0, font=UI_FONT_MONO_SMALL, wrap="word",
             state="disabled", padx=scale_px(10), pady=scale_px(8), spacing1=1)
         self.log_text.tag_configure("ts", foreground=UI_LOG_TS)
@@ -1052,51 +952,17 @@ class App:
         self.log_text.tag_configure("ok", foreground=UI_LOG_OK)
         self.log_text.tag_configure("warn", foreground=UI_LOG_WARN)
         self.log_text.tag_configure("count", foreground=UI_LOG_COUNT)
-        if self._log_collapsed:
-            self.log_summary_lbl.pack(side="left", padx=(scale_px(6), 0))
+        self.log_text.pack(fill="x")
+        if not self._log_collapsed:
+            try:
+                self.log_summary_lbl.pack_forget()
+            except Exception:
+                pass
+            self.log_text.configure(height=3 if self._compact_mode else 5)
+            self.btn_log_toggle.configure(text="收起")
+        else:
             self.btn_log_toggle.configure(text="展开")
             self._layout_log_summary()
-        else:
-            self.log_summary_lbl.pack_forget()
-            self.log_text.pack(fill="x", pady=(scale_px(8), 0))
-            self.btn_log_toggle.configure(text="收起")
-
-        # ---------- 高级说明折叠面板 ----------
-        guide_card = Card(container)
-        guide_card.pack(fill="x", padx=scale_px(16), pady=(scale_px(6), scale_px(6)))
-        gh = tk.Frame(guide_card.body, bg=UI_CARD, cursor="hand2", takefocus=1,
-                      highlightthickness=2, highlightbackground=UI_CARD, highlightcolor=UI_PRIMARY,
-                      padx=scale_px(4), pady=scale_px(4))
-        gh.pack(fill="x")
-        self.guide_arrow = tk.Label(gh, text="▸", bg=UI_CARD, fg=UI_MUTED,
-                                    font=UI_FONT_CARD_TITLE, cursor="hand2")
-        self.guide_arrow.pack(side="left")
-        g_title = tk.Label(gh, text="高级说明 / 使用指南", bg=UI_CARD, fg=UI_TEXT,
-                           font=UI_FONT_CARD_TITLE, cursor="hand2")
-        g_title.pack(side="left", padx=(scale_px(4), scale_px(8)))
-        g_sub = tk.Label(gh, text="Raw Input · DirectInput · 跟随模式 · 场地技能宏 · 权限与排查", bg=UI_CARD,
-                         fg=UI_MUTED, font=UI_FONT_SMALL, cursor="hand2", justify="left", anchor="w")
-        g_sub.pack(side="left")
-        bind_wraplength(g_sub, gh, margin=170)
-        self._compact_labels.append((g_sub, {"side": "left"}))
-        self.guide_btn = make_flat_button(gh, "展开", self._toggle_guide_panel, "ghost",
-                                          font=UI_FONT_SMALL, padx=8, pady=3)
-        self.guide_btn.pack(side="right")
-        self._make_focusable(self.guide_btn, base_bg=UI_CARD)
-        self._guide_hdr_widgets = (gh, self.guide_arrow, g_title, g_sub)
-        bind_accordion_header(gh, self._guide_hdr_widgets, self.guide_arrow,
-                              self._toggle_guide_panel)
-        self.guide_body = tk.Frame(guide_card.body, bg=UI_CARD)
-        self.guide_text = tk.Text(
-            self.guide_body, height=11, bg=UI_SURFACE_ALT, fg=UI_TEXT, relief="flat", bd=0,
-            highlightthickness=0, font=UI_FONT_BODY, wrap="word",
-            padx=scale_px(12), pady=scale_px(10), spacing1=1, spacing3=2)
-        populate_guide_text(self.guide_text)
-        self.guide_text.pack(fill="x")
-        if self._guide_open:
-            self.guide_body.pack(fill="x", pady=(scale_px(8), 0))
-            self.guide_arrow.configure(text="▾")
-            self.guide_btn.configure(text="收起")
 
         footer_lbl = tk.Label(container, text="作者：%s  ·  开源协议：%s" % (APP_AUTHORS, APP_LICENSE),
                               bg=UI_BG, fg=UI_MUTED_STRONG, font=UI_FONT_SMALL)
@@ -1104,8 +970,8 @@ class App:
         footer_lbl.pack(**footer_pack)
         self._compact_labels.append((footer_lbl, footer_pack))
         self._refresh_shortcut_texts()
-        self._refresh_follow_tip()
         self._layout_calib_controls()
+        self._layout_sections()
         self._refresh_last_sync_style()
 
     def _bind_vars(self):
@@ -1115,6 +981,9 @@ class App:
         self.auto_start_var.trace_add("write", lambda *a: self._apply_auto_start())
         self.calib_var.trace_add("write", lambda *a: self._apply_calib())
         self.teleport_auto_var.trace_add("write", lambda *a: self._apply_auto_teleport())
+        self.auto_accept_party_var.trace_add("write", lambda *a: self._apply_auto_accept())
+        self.auto_accept_teleport_var.trace_add("write", lambda *a: self._apply_auto_accept())
+        self.auto_accept_local_only_var.trace_add("write", lambda *a: self._apply_auto_accept())
         self.verbose_var.trace_add("write", lambda *a: setattr(self.engine, "verbose", bool(self.verbose_var.get())))
         self.last_sync_var.trace_add("write", lambda *a: self._refresh_last_sync_style())
         self.calib_status_var.trace_add(
@@ -1123,6 +992,9 @@ class App:
         self.teleport_status_var.trace_add(
             "write", lambda *a: self._sync_optional_status_label(
                 getattr(self, "teleport_state_lbl", None), self.teleport_status_var))
+        self.invite_status_var.trace_add(
+            "write", lambda *a: self._sync_optional_status_label(
+                getattr(self, "invite_state_lbl", None), self.invite_status_var))
 
     def _apply_side_sync(self):
         self.engine.set_side_sync(bool(self.side_var.get()))
@@ -1151,7 +1023,6 @@ class App:
         self.calib_dev_var.set("%.1f" % dev)
         self.engine.set_calib(bool(self.calib_var.get()), strategy, dev)
         self._save_config()
-        self._refresh_adv_opt_summary()
 
     def _apply_auto_teleport(self):
         """应用跨图自动传送开关与配置。"""
@@ -1162,7 +1033,20 @@ class App:
             self.teleport_bidirectional)
         self._save_config()
         self._append_log("跨图自动传送已%s" % ("开启" if self.teleport_auto_default else "关闭"))
-        self._refresh_adv_opt_summary()
+
+    def _apply_auto_accept(self):
+        """应用自动同意邀请开关（默认开启；传送邀请默认宽松版，可收窄为仅本地两个角色）。"""
+        party_on = bool(self.auto_accept_party_var.get())
+        tele_on = bool(self.auto_accept_teleport_var.get())
+        local_only = bool(self.auto_accept_local_only_var.get())
+        self.auto_accept_party_default = party_on
+        self.auto_accept_teleport_default = tele_on
+        self.auto_accept_local_only_default = local_only
+        self.engine.set_auto_accept(party_on, tele_on, local_only)
+        self._save_config()
+        self._append_log("自动同意设置已更新：队伍邀请=%s，传送邀请=%s，传送范围=%s" % (
+            "开" if party_on else "关", "开" if tele_on else "关",
+            "仅本地另一角色（严格）" if local_only else "队伍内任意成员（宽松）"))
 
     def _refresh_teleport_summary(self):
         alt_name = getattr(self, "teleport_alt_name", "") or ""
@@ -1191,7 +1075,6 @@ class App:
         extra_txt = (" · 其他角色 %d 个" % extra_n) if extra_n > 0 else ""
         self.teleport_summary_var.set("%s %s %s%s · %s%s · %s" % (
             main_n, arrow, alt_n, mode, detail, extra_txt, key_txt))
-        self._refresh_adv_opt_summary()
 
     def _open_teleport_settings(self):
         if self.teleport_dialog is not None:
@@ -1238,6 +1121,30 @@ class App:
             return "退出跟随模式" + self._hk_suffix(self.follow_hotkey_mods, self.follow_hotkey_vk)
         return "跟随模式" + self._hk_suffix(self.follow_hotkey_mods, self.follow_hotkey_vk)
 
+    def _teleport_btn_text(self):
+        state = "开" if self.teleport_auto_var.get() else "关"
+        return "自动跨图：%s%s" % (
+            state, self._hk_suffix(self.teleport_toggle_hotkey_mods, self.teleport_toggle_hotkey_vk))
+
+    def _toggle_teleport_quick(self):
+        """主界面「自动跨图」快捷开关：开启前要求已绑定传送菜单键且已开启同步。"""
+        if not self.teleport_auto_var.get():
+            if not self.teleport_vk:
+                messagebox.showwarning(
+                    "请先绑定传送菜单键",
+                    "自动跨图需要先在「设置 → 键位设置」里绑定“传送菜单键”。",
+                    parent=self.root)
+                self._open_settings("keysync", "basic")
+                return
+            if not self.engine.enabled:
+                messagebox.showwarning(
+                    "请先开始同步",
+                    "自动跨图依赖同步：请先点「开始同步」再开启自动跨图。",
+                    parent=self.root)
+                return
+        self.teleport_auto_var.set(not self.teleport_auto_var.get())
+        self._update_toggle_ui()
+
     def _main_slot_label(self):
         try:
             fg = user32.GetForegroundWindow()
@@ -1276,90 +1183,6 @@ class App:
         except Exception:
             pass
 
-    def _refresh_follow_tip_text(self):
-        hk_follow = format_binding(self.follow_hotkey_mods, self.follow_hotkey_vk)
-        hk_macro = format_binding(self.follow_macro_mods, self.follow_macro_vk)
-        # 拆成两行短句，避免超长 → 串在窄卡片里换行后糊成一团
-        steps = ("① 复制跟随宏 → ② 小号粘贴到游戏宏并绑定热键 → ③ 在「键位设置」录制跟随宏键\n"
-                 "④ 设置「跟随模式」快捷键 → ⑤ 开启同步后按跟随模式键")
-        macro_set = bool(self.follow_macro_vk)
-        follow_set = bool(self.follow_hotkey_vk)
-        if not macro_set:
-            status = "当前尚未设置「跟随宏键」：请先复制宏并在小号游戏内绑定，再回来录制「跟随宏键」。"
-        elif not follow_set:
-            status = "当前跟随宏键：%s；下一步请设置「跟随模式」快捷键。" % hk_macro
-        else:
-            status = "已就绪：跟随宏键 %s，跟随模式键 %s。开启同步后按跟随模式键即可进入跟随模式。" % (
-                hk_macro, hk_follow)
-        self.follow_tip_text_var.set(steps)
-        self.follow_tip_status_var.set(status)
-        try:
-            if hasattr(self, "follow_tip_status_lbl"):
-                self.follow_tip_status_lbl.configure(
-                    fg=UI_SUCCESS_TEXT if status.startswith("已就绪") else UI_TEXT)
-        except Exception:
-            pass
-        # 下一步提示为空时隐藏 Label，避免空行占位与正文/状态行粘连
-        try:
-            next_lbl = getattr(self, "follow_tip_next_lbl", None)
-            if self._follow_tip_copied:
-                self.follow_tip_next_var.set(FOLLOW_MACRO_TIP_NEXT)
-                if next_lbl is not None and next_lbl.winfo_manager() != "pack":
-                    next_lbl.pack(fill="x", anchor="w", pady=(scale_px(4), 0))
-            else:
-                self.follow_tip_next_var.set("")
-                if next_lbl is not None and next_lbl.winfo_manager() == "pack":
-                    next_lbl.pack_forget()
-        except Exception:
-            pass
-        try:
-            if hasattr(self, "follow_copy_btn"):
-                if macro_set:
-                    self.follow_copy_btn.grid_remove()
-                else:
-                    self.follow_copy_btn.grid()
-            # “打开键位设置”始终保留：已就绪时也方便进入修改键位，避免按钮行残缺
-            if hasattr(self, "follow_settings_btn"):
-                self.follow_settings_btn.grid()
-        except Exception:
-            pass
-
-    def _copy_follow_macro_from_tip(self):
-        def done():
-            self._follow_tip_copied = True
-            self._refresh_follow_tip_text()
-        copy_follow_macro(self.root, self.follow_copy_btn, self._append_log,
-                          restore_text="复制跟随宏", on_done=done)
-
-    def _refresh_follow_tip(self):
-        show = ((not self.follow_tip_dismissed) and (not self._tip_hidden_session)
-                and (not self.engine.enabled) and (not self._compact_mode))
-        try:
-            if show and not self._tip_shown:
-                self._refresh_follow_tip_text()
-                before_w = getattr(self, "win_card", None)
-                pack_kwargs = {"fill": "x", "padx": scale_px(16), "pady": (scale_px(2), scale_px(6))}
-                if before_w is not None:
-                    pack_kwargs["before"] = before_w
-                self.follow_tip_card.pack(**pack_kwargs)
-                self._tip_shown = True
-            elif (not show) and self._tip_shown:
-                self.follow_tip_card.pack_forget()
-                self._tip_shown = False
-        except Exception:
-            pass
-
-    def _dismiss_follow_tip(self, permanent=False):
-        if permanent:
-            self.follow_tip_dismissed = True
-            self._save_config()
-        else:
-            self._tip_hidden_session = True
-        self._follow_tip_copied = False
-        self._refresh_follow_tip_text()
-        self._refresh_follow_tip()
-        self._update_state_hint()
-
     def _refresh_wl_summary(self):
         count = sum(1 for e in self.follow_whitelist if normalize_wl_entry(e)[1])
         self.wl_summary_var.set("单独设置 %d/%d · 空格固定放行" % (count, FOLLOW_WL_SLOTS))
@@ -1371,19 +1194,16 @@ class App:
                 count, GROUND_MACRO_SLOTS))
         else:
             self.ground_summary_var.set("未配置 · 最多 %d 个槽位 · 默认占位符 <t>" % GROUND_MACRO_SLOTS)
-        self._refresh_adv_opt_summary()
 
     def _refresh_shortcut_texts(self):
         self._refresh_wl_summary()
         self._refresh_ground_summary()
         self._refresh_teleport_summary()
-        self._refresh_follow_tip_text()
         try:
             if hasattr(self, "scale_btn"):
                 self.scale_btn.configure(text="缩放 %d%% ↻" % int(round(get_ui_scale() * 100)))
         except Exception:
             pass
-        self._refresh_adv_opt_summary()
         self._update_toggle_ui()
 
     def _set_btn_style(self, b, bg, active_bg, fg=UI_ON_PRIMARY, border=None, focus_color=None):
@@ -1450,22 +1270,30 @@ class App:
         e = self.engine
         try:
             self.toggle_btn.configure(text=self._toggle_btn_text())
-            self.follow_btn.configure(text=self._follow_btn_text())
             # 开始/停止同步始终是唯一实心主按钮
             self._set_btn_style(self.toggle_btn, UI_PRIMARY, UI_PRIMARY_DARK, UI_ON_PRIMARY,
                                 border=UI_PRIMARY, focus_color=UI_PRIMARY_DARK)
-            if e.enabled and e.follow_mode:
-                self._set_btn_style(self.follow_btn, UI_FOLLOW_SOFT, UI_FOLLOW_SOFT_HOVER, UI_FOLLOW_DARK,
-                                    border=UI_FOLLOW_BORDER, focus_color=UI_FOLLOW_DARK)
+            # 自动跨图：开启用成功绿，关闭用中性
+            self.teleport_btn.configure(text=self._teleport_btn_text())
+            if self.teleport_auto_var.get():
+                self._set_btn_style(self.teleport_btn, UI_SUCCESS_SOFT, UI_SUCCESS_SOFT, UI_SUCCESS_TEXT,
+                                    border=UI_SUCCESS_TEXT, focus_color=UI_SUCCESS_TEXT)
             else:
-                self._set_btn_style(self.follow_btn, UI_SURFACE_ALT, UI_SURFACE_PRESSED, UI_TEXT,
+                self._set_btn_style(self.teleport_btn, UI_SURFACE_ALT, UI_SURFACE_PRESSED, UI_TEXT,
                                     border=UI_BORDER_STRONG, focus_color=UI_PRIMARY)
-            self._set_btn_style(self.btn_test, UI_SURFACE_ALT, UI_SURFACE_PRESSED, UI_TEXT,
-                                border=UI_BORDER_STRONG, focus_color=UI_PRIMARY)
+            # 跟随模式按钮已移入设置窗口（若设置未打开则不存在）
+            fb = getattr(self, "follow_btn", None)
+            if fb is not None:
+                fb.configure(text=self._follow_btn_text())
+                if e.enabled and e.follow_mode:
+                    self._set_btn_style(fb, UI_FOLLOW_SOFT, UI_FOLLOW_SOFT_HOVER, UI_FOLLOW_DARK,
+                                        border=UI_FOLLOW_BORDER, focus_color=UI_FOLLOW_DARK)
+                else:
+                    self._set_btn_style(fb, UI_SURFACE_ALT, UI_SURFACE_PRESSED, UI_TEXT,
+                                        border=UI_BORDER_STRONG, focus_color=UI_PRIMARY)
         except Exception:
             pass
         self._update_state_hint()
-        self._refresh_follow_tip()
         self._refresh_pill()
 
     def _update_window_count(self):
@@ -1573,41 +1401,7 @@ class App:
             pass
 
     def _toggle_log_panel(self):
-        self._log_collapsed = not self._log_collapsed
-        try:
-            if self._log_collapsed:
-                self.log_text.pack_forget()
-                if getattr(self, "log_summary_lbl", None) is not None and \
-                        self.log_summary_lbl.winfo_manager() != "pack":
-                    self.log_summary_lbl.pack(side="left", padx=(scale_px(6), 0))
-                    self._layout_log_summary()
-                self.btn_log_toggle.configure(text="展开")
-            else:
-                if getattr(self, "log_summary_lbl", None) is not None:
-                    self.log_summary_lbl.pack_forget()
-                self.log_text.pack(fill="x", pady=(scale_px(8), 0))
-                self.log_text.configure(height=3 if self._compact_mode else 5)
-                self.btn_log_toggle.configure(text="收起")
-            self.scroll.body.update_idletasks()
-            self.scroll._on_body_configure()
-        except Exception:
-            pass
-
-    def _toggle_guide_panel(self):
-        self._guide_open = not self._guide_open
-        try:
-            if self._guide_open:
-                self.guide_body.pack(fill="x", pady=(scale_px(8), 0))
-                self.guide_arrow.configure(text="▾")
-                self.guide_btn.configure(text="收起")
-            else:
-                self.guide_body.pack_forget()
-                self.guide_arrow.configure(text="▸")
-                self.guide_btn.configure(text="展开")
-            self.scroll.body.update_idletasks()
-            self.scroll._on_body_configure()
-        except Exception:
-            pass
+        self._toggle_section("log")
 
     # ---------- 弹窗 ----------
     def _show_guide(self):
@@ -1639,8 +1433,8 @@ class App:
             top.geometry("620x620")
         top.transient(self.root)
         self._guide_modal = top
-        make_dialog_header(top, "使用说明 / 高级说明",
-                           "主界面只保留精简提示，完整说明集中在这里。",
+        make_dialog_header(top, "使用说明",
+                           "完整使用说明与常见问题集中在这里。",
                            bg=UI_BG, padx=20, top_pad=14, bottom_pad=6)
         body_wrap = tk.Frame(top, bg=UI_BG)
         body_wrap.pack(fill="both", expand=True, padx=scale_px(16), pady=(0, scale_px(4)))
@@ -1666,6 +1460,257 @@ class App:
         close_btn.pack(side="right")
         make_focusable(close_btn, focus_color=UI_PRIMARY_DARK)
 
+    def _open_settings(self, tab="feature", key_tab=None):
+        """打开「设置」窗口：功能设置 + 键位设置（内嵌 KeySettingsDialog）两个页签。"""
+        top = getattr(self, "settings_top", None)
+        if top is not None:
+            try:
+                if top.winfo_exists():
+                    top.lift()
+                    top.focus_force()
+                    self._switch_settings_tab(tab)
+                    if tab == "keysync" and key_tab and getattr(self, "settings_key_dialog", None):
+                        self.settings_key_dialog._switch_tab(key_tab)
+                    return
+            except Exception:
+                pass
+        top = tk.Toplevel(self.root)
+        guard_iconic_repaint_flash(top)
+        top.title("设置")
+        top.configure(bg=UI_BG)
+        top.resizable(True, True)
+        top.transient(self.root)
+        top.protocol("WM_DELETE_WINDOW", self._close_settings)
+        setup_ttk_styles(top)
+        self.settings_top = top
+        self.settings_tab = None
+        self.settings_tab_btns = {}
+        self.settings_tab_inds = {}
+        self.settings_bodies = {}
+
+        make_dialog_header(top, "设置", "功能开关与键位统一在此配置。",
+                           bg=UI_BG, padx=20, top_pad=14, bottom_pad=8)
+        tabs = tk.Frame(top, bg=UI_BG)
+        tabs.pack(fill="x", padx=scale_px(20), pady=(0, scale_px(8)))
+        for key, label in (("feature", "功能设置"), ("keysync", "键位设置")):
+            holder = tk.Frame(tabs, bg=UI_BG)
+            holder.pack(side="left", padx=(0, scale_px(6)))
+            btn = tk.Button(holder, text=label, command=lambda k=key: self._switch_settings_tab(k),
+                            font=(UI_FONT, 10), relief="flat", bd=0, highlightthickness=1,
+                            highlightbackground=UI_BORDER, highlightcolor=UI_PRIMARY,
+                            padx=scale_px(14), pady=scale_px(6), cursor="hand2", takefocus=1)
+            btn.pack()
+            self._make_focusable(btn, base_bg=UI_BORDER_STRONG)
+            ind = tk.Frame(holder, bg=UI_BG, height=scale_px(2))
+            ind.pack(fill="x")
+            self.settings_tab_btns[key] = btn
+            self.settings_tab_inds[key] = ind
+
+        feature_body = tk.Frame(top, bg=UI_BG)
+        key_body = tk.Frame(top, bg=UI_BG)
+        self.settings_bodies["feature"] = feature_body
+        self.settings_bodies["keysync"] = key_body
+
+        self._build_feature_settings(feature_body)
+        self.settings_key_dialog = KeySettingsDialog(self, "basic", container=key_body, top=top)
+
+        try:
+            wa = get_work_area()
+            if wa:
+                wa_x, wa_y, wa_r, wa_b = wa
+                ww, wh = wa_r - wa_x, wa_b - wa_y
+            else:
+                wa_x = wa_y = 0
+                ww, wh = top.winfo_screenwidth(), top.winfo_screenheight()
+            w = min(scale_px(820), max(scale_px(560), ww - scale_px(32)))
+            h = min(scale_px(820), max(scale_px(420), wh - scale_px(40)))
+            top.geometry("%dx%d+%d+%d" % (w, h, wa_x + max(0, (ww - w) // 2),
+                                         wa_y + max(0, (wh - h) // 2)))
+            top.minsize(min(scale_px(560), w), min(scale_px(420), h))
+        except Exception:
+            top.geometry("760x700")
+
+        self._switch_settings_tab(tab)
+        if tab == "keysync" and key_tab:
+            self.settings_key_dialog._switch_tab(key_tab)
+
+    def _close_settings(self):
+        try:
+            if getattr(self, "settings_key_dialog", None) is not None:
+                self.settings_key_dialog._stop_recording()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "settings_top", None) is not None:
+                self.settings_top.destroy()
+        except Exception:
+            pass
+        self.settings_top = None
+        self.settings_key_dialog = None
+
+    def _switch_settings_tab(self, key):
+        self.settings_tab = key
+        for k, frame in getattr(self, "settings_bodies", {}).items():
+            if k == key:
+                if frame.winfo_manager() != "pack":
+                    frame.pack(fill="both", expand=True)
+            elif frame.winfo_manager() == "pack":
+                frame.pack_forget()
+        for k, btn in getattr(self, "settings_tab_btns", {}).items():
+            active = (k == key)
+            try:
+                btn.configure(bg=UI_PRIMARY_SOFT if active else UI_BG,
+                              fg=UI_PRIMARY_DARK if active else UI_TEXT)
+            except Exception:
+                pass
+            ind = getattr(self, "settings_tab_inds", {}).get(k)
+            if ind is not None:
+                try:
+                    ind.configure(bg=UI_PRIMARY if active else UI_BG)
+                except Exception:
+                    pass
+
+    def _build_feature_settings(self, body):
+        """构建「功能设置」页签内容，复用 App 的变量与回调。"""
+        def option_row(parent, title, sub=None, sub_var=None, var=None, link_text=None,
+                       link_cmd=None, tag=None, click_cmd=None):
+            r = tk.Frame(parent, bg=UI_SURFACE_ALT, highlightthickness=1,
+                         highlightbackground=UI_BORDER, highlightcolor=UI_BORDER)
+            r.pack(fill="x", pady=scale_px(3))
+            r.grid_columnconfigure(0, weight=1)
+            r.grid_columnconfigure(1, weight=0, minsize=scale_px(64))
+            t = tk.Frame(r, bg=UI_SURFACE_ALT)
+            t.grid(row=0, column=0, sticky="w", padx=(scale_px(10), scale_px(8)), pady=scale_px(6))
+            trow = tk.Frame(t, bg=UI_SURFACE_ALT)
+            trow.pack(anchor="w")
+            title_lbl = tk.Label(trow, text=title, bg=UI_SURFACE_ALT, fg=UI_TEXT, font=UI_FONT_BODY)
+            title_lbl.pack(side="left")
+            if tag:
+                tk.Label(trow, text=tag, bg=UI_SURFACE_PRESSED, fg=UI_TEXT, font=UI_FONT_SMALL,
+                         padx=scale_px(5)).pack(side="left", padx=(scale_px(6), 0))
+            sub_lbl = None
+            if sub is not None or sub_var is not None:
+                kw = {"textvariable": sub_var} if sub_var is not None else {"text": sub}
+                sub_lbl = tk.Label(t, bg=UI_SURFACE_ALT, fg=UI_MUTED_STRONG, font=UI_FONT_SMALL,
+                                   justify="left", anchor="w", **kw)
+                sub_lbl.pack(anchor="w", pady=(scale_px(1), 0))
+                bind_wraplength(sub_lbl, r, margin=88)
+            if var is not None:
+                Toggle(r, var, bg=UI_SURFACE_ALT).grid(row=0, column=1, sticky="e",
+                                                       padx=(scale_px(8), scale_px(10)), pady=scale_px(6))
+            elif link_text is not None:
+                btn = make_flat_button(r, link_text, link_cmd, "ghost",
+                                       font=UI_FONT_SMALL, padx=8, pady=4)
+                btn.grid(row=0, column=1, sticky="e", padx=(0, scale_px(10)))
+                self._make_focusable(btn, base_bg=UI_SURFACE_ALT)
+            if click_cmd is not None:
+                for w in (r, t, trow, title_lbl, sub_lbl):
+                    if w is not None:
+                        try:
+                            w.configure(cursor="hand2")
+                            w.bind("<Button-1>", lambda e, fn=click_cmd: fn())
+                        except Exception:
+                            pass
+            return r
+
+        def section_title(parent, title, right_var=None):
+            h = tk.Frame(parent, bg=UI_CARD)
+            h.pack(fill="x", pady=(scale_px(10), scale_px(2)))
+            h.grid_columnconfigure(0, weight=1)
+            h.grid_columnconfigure(1, weight=0, minsize=scale_px(64))
+            tk.Label(h, text=title, bg=UI_CARD, fg=UI_TEXT,
+                     font=UI_FONT_SECTION_TITLE).grid(row=0, column=0, sticky="w")
+            if right_var is not None:
+                Toggle(h, right_var, bg=UI_CARD).grid(row=0, column=1, sticky="e")
+            return h
+
+        card = Card(body, padx=16, pady=10)
+        card.pack(fill="x", padx=scale_px(16), pady=(scale_px(6), scale_px(6)))
+        cbody = card.body
+
+        section_title(cbody, "同步")
+        option_row(cbody, "同步鼠标侧键", "按键 4 / 5 · 需在游戏内绑定为快捷键", var=self.side_var)
+        option_row(cbody, "同步鼠标视角与滚轮", "右键拖动转镜头 · 滚轮缩放", var=self.mouse_var)
+        option_row(cbody, "启动时自动开始同步（延迟 5 秒）",
+                   "默认关闭；开启后识别到 2 个 FF14 窗口再等约 5 秒自动开启", var=self.auto_start_var)
+
+        section_title(cbody, "跟随模式")
+        fr = tk.Frame(cbody, bg=UI_CARD)
+        fr.pack(fill="x", pady=scale_px(3))
+        fr.grid_columnconfigure(0, weight=1)
+        fr.grid_columnconfigure(1, weight=0, minsize=scale_px(64))
+        self.follow_btn = make_flat_button(fr, self._follow_btn_text(), self._toggle_follow,
+                                           "secondary", font=(UI_FONT, 10, "bold"), padx=14, pady=6)
+        self.follow_btn.grid(row=0, column=1, sticky="e")
+        self._make_focusable(self.follow_btn)
+        option_row(cbody, "跟随中按技能等按键自动切回同步",
+                   "移动键、空格与放行单键除外；纯修饰键不触发", var=self.auto_resume_var)
+        option_row(cbody, "跟随放行单键", sub_var=self.wl_summary_var,
+                   link_text="设置 ›", link_cmd=lambda: self._open_settings("keysync", "whitelist"),
+                   click_cmd=lambda: self._open_settings("keysync", "whitelist"))
+
+        section_title(cbody, "场地技能宏")
+        option_row(cbody, "场地技能宏", sub_var=self.ground_summary_var,
+                   link_text="设置 ›", link_cmd=lambda: self._open_settings("keysync", "ground"),
+                   click_cmd=lambda: self._open_settings("keysync", "ground"))
+
+        section_title(cbody, "自动校准（坐标纠偏）", right_var=self.calib_var)
+        cl_box, _ = make_info_block(cbody, "只读游戏内存获取坐标；偏差超阈值时短暂接管跟随者走位，回到阈值内自动交还")
+        cl_box.pack(fill="x", pady=(0, scale_px(4)))
+        self.calib_grid = tk.Frame(cbody, bg=UI_CARD)
+        self.calib_grid.pack(fill="x", pady=(scale_px(2), 0))
+        self.calib_grid.bind("<Configure>", lambda e: self._layout_calib_controls(e.width))
+        self.calib_left = tk.Frame(self.calib_grid, bg=UI_CARD)
+        tk.Label(self.calib_left, text="偏差阈值", bg=UI_CARD, fg=UI_MUTED_STRONG,
+                 font=UI_FONT_BODY).pack(side="left")
+        cl_dev = ttk.Spinbox(self.calib_left, from_=1.5, to=10.0, increment=0.5, width=5,
+                             textvariable=self.calib_dev_var, font=UI_FONT_BODY,
+                             style="Main.TSpinbox", command=self._apply_calib)
+        cl_dev.pack(side="left", padx=(scale_px(6), scale_px(3)))
+        cl_dev.bind("<FocusOut>", lambda e: self._apply_calib())
+        tk.Label(self.calib_left, text="码", bg=UI_CARD, fg=UI_MUTED_STRONG,
+                 font=UI_FONT_SMALL).pack(side="left")
+        self.calib_right = tk.Frame(self.calib_grid, bg=UI_CARD)
+        tk.Label(self.calib_right, text="距离策略", bg=UI_CARD, fg=UI_MUTED_STRONG,
+                 font=UI_FONT_BODY).pack(side="left")
+        cl_combo = ttk.Combobox(self.calib_right, textvariable=self.calib_strategy_var, width=18,
+                                state="readonly", font=UI_FONT_BODY, style="Main.TCombobox",
+                                values=tuple(CALIB_STRATEGY_LABELS.values()))
+        cl_combo.pack(side="left", padx=(scale_px(6), 0))
+        cl_combo.bind("<<ComboboxSelected>>", lambda e: self._apply_calib())
+        self.calib_state_lbl = tk.Label(cbody, textvariable=self.calib_status_var,
+                                        bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
+                                        justify="left", anchor="w")
+        bind_wraplength(self.calib_state_lbl, cbody, margin=8)
+        self._sync_optional_status_label(self.calib_state_lbl, self.calib_status_var)
+
+        section_title(cbody, "自动传送（跨图）", right_var=self.teleport_auto_var)
+        tp_box, _ = make_info_block(cbody, "检测到主号与小号不同地图时自动传送；需先配置角色与传送菜单键")
+        tp_box.pack(fill="x", pady=(0, scale_px(3)))
+        option_row(cbody, "传送角色与目标设置", sub_var=self.teleport_summary_var,
+                   link_text="设置 ›", link_cmd=self._open_teleport_settings,
+                   click_cmd=self._open_teleport_settings)
+        option_row(cbody, "自动同意传送邀请",
+                   "仅当本地另一绑定角色在队伍内时自动同意；默认接受队伍内任意成员的传送邀请",
+                   var=self.auto_accept_teleport_var)
+        option_row(cbody, "传送邀请仅限本地另一角色（严格）",
+                   "关闭=宽松（队伍内任何成员的传送邀请都接受）；开启=仅当队伍里只有本地两个绑定角色时接受",
+                   var=self.auto_accept_local_only_var)
+        self.teleport_state_lbl = tk.Label(cbody, textvariable=self.teleport_status_var,
+                                           bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
+                                           justify="left", anchor="w")
+        bind_wraplength(self.teleport_state_lbl, cbody, margin=8)
+        self._sync_optional_status_label(self.teleport_state_lbl, self.teleport_status_var)
+
+        section_title(cbody, "自动同意邀请")
+        option_row(cbody, "自动同意队伍邀请",
+                   "仅当本地主号与小号均在线，且邀请发起者是本地另一绑定角色", var=self.auto_accept_party_var)
+        self.invite_state_lbl = tk.Label(cbody, textvariable=self.invite_status_var,
+                                         bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
+                                         justify="left", anchor="w")
+        bind_wraplength(self.invite_state_lbl, cbody, margin=8)
+        self._sync_optional_status_label(self.invite_state_lbl, self.invite_status_var)
+
     def _open_key_settings(self, tab="basic"):
         if self.key_dialog is not None:
             try:
@@ -1687,8 +1732,8 @@ class App:
         self.park_hotkey_vk = int(cfg.get("park_hotkey_vk", self.park_hotkey_vk))
         self.follow_macro_mods = int(cfg["follow_macro_mods"])
         self.follow_macro_vk = int(cfg["follow_macro_vk"])
-        self.test_hotkey_mods = int(cfg.get("test_hotkey_mods", 0))
-        self.test_hotkey_vk = int(cfg.get("test_hotkey_vk", 0))
+        self.teleport_toggle_hotkey_mods = int(cfg.get("teleport_toggle_hotkey_mods", self.teleport_toggle_hotkey_mods))
+        self.teleport_toggle_hotkey_vk = int(cfg.get("teleport_toggle_hotkey_vk", self.teleport_toggle_hotkey_vk))
         self.teleport_mods = int(cfg.get("teleport_mods", self.teleport_mods))
         self.teleport_vk = int(cfg.get("teleport_vk", self.teleport_vk))
         self.follow_whitelist = sanitize_whitelist(cfg.get("follow_whitelist", []))
@@ -1698,8 +1743,8 @@ class App:
             self.hotkey_mods, self.hotkey_vk,
             self.follow_hotkey_mods, self.follow_hotkey_vk,
             self.follow_macro_mods, self.follow_macro_vk,
-            self.test_hotkey_mods, self.test_hotkey_vk,
             self.park_hotkey_mods, self.park_hotkey_vk,
+            self.teleport_toggle_hotkey_mods, self.teleport_toggle_hotkey_vk,
         )
         self.engine.set_follow_whitelist(self.follow_whitelist)
         self.engine.set_move_keys(self.move_keys)
@@ -1709,17 +1754,15 @@ class App:
             self.teleport_profiles, self.teleport_main_name, self.teleport_alt_name,
             self.teleport_bidirectional)
         self._save_config()
-        self._follow_tip_copied = False
         self._refresh_shortcut_texts()
         wl_desc = "、".join(format_wl_entry(m, v) for m, v in self.follow_whitelist if v) or "无"
         move_desc = "/".join(vk_display_name(v, 0, False) for v in self.move_keys if v) or "无"
         gm_count = sum(1 for s in self.ground_macros if s.get("vk"))
-        self._append_log("键位设置已更新：开始/停止=%s，跟随模式=%s，定点留守=%s，跟随宏=%s，发送测试键=%s，传送菜单=%s，放行单键=空格+%s，移动键=%s，场地技能宏=%d 个" % (
+        self._append_log("键位设置已更新：开始/停止=%s，跟随模式=%s，定点留守=%s，跟随宏=%s，传送菜单=%s，放行单键=空格+%s，移动键=%s，场地技能宏=%d 个" % (
             format_binding(self.hotkey_mods, self.hotkey_vk),
             format_binding(self.follow_hotkey_mods, self.follow_hotkey_vk),
             format_binding(self.park_hotkey_mods, self.park_hotkey_vk),
             format_binding(self.follow_macro_mods, self.follow_macro_vk),
-            format_binding(self.test_hotkey_mods, self.test_hotkey_vk),
             format_binding(self.teleport_mods, self.teleport_vk),
             wl_desc,
             move_desc,
@@ -1942,6 +1985,8 @@ class App:
                     self._toggle_follow()
                 elif kind == "toggle_park":
                     self._toggle_park()
+                elif kind == "toggle_teleport":
+                    self._toggle_teleport_quick()
                 elif kind == "follow_mode":
                     self._update_toggle_ui()
                 elif kind == "park_mode":
@@ -1950,6 +1995,8 @@ class App:
                     self.calib_status_var.set(ev[1])
                 elif kind == "teleport":
                     self.teleport_status_var.set(ev[1])
+                elif kind == "invite":
+                    self.invite_status_var.set(ev[1])
                 elif kind == "sync_auto_stopped":
                     self._auto_started = True
                     self._cancel_auto_start()
@@ -1961,8 +2008,6 @@ class App:
                             dlg.handle_capture(ev)
                         except Exception as e:
                             self._append_log("键位录制处理异常：%s" % e)
-                elif kind == "test_key":
-                    self.engine.test_key()
                 elif kind == "log":
                     text = ev[1]
                     if text.startswith("异常检测"):
@@ -2010,7 +2055,8 @@ class App:
             "follow_hotkey_mods": self.follow_hotkey_mods, "follow_hotkey_vk": self.follow_hotkey_vk,
             "park_hotkey_mods": self.park_hotkey_mods, "park_hotkey_vk": self.park_hotkey_vk,
             "follow_macro_mods": self.follow_macro_mods, "follow_macro_vk": self.follow_macro_vk,
-            "test_hotkey_mods": self.test_hotkey_mods, "test_hotkey_vk": self.test_hotkey_vk,
+            "teleport_toggle_hotkey_mods": self.teleport_toggle_hotkey_mods,
+            "teleport_toggle_hotkey_vk": self.teleport_toggle_hotkey_vk,
             "follow_whitelist": list(self.follow_whitelist),
             "move_keys": list(self.move_keys),
             "auto_resume": bool(self.auto_resume_var.get()),
@@ -2019,7 +2065,6 @@ class App:
                 self.calib_strategy_var.get(), self.calib_strategy_default),
             "calib_deviation": sanitize_calib_deviation(self.calib_dev_var.get()),
             "auto_start_sync": bool(self.auto_start_var.get()),
-            "follow_tip_dismissed": bool(self.follow_tip_dismissed),
             "ground_macros": [dict(s) for s in self.ground_macros],
             "teleport_auto": bool(self.teleport_auto_var.get()),
             "teleport_mods": self.teleport_mods,
@@ -2034,6 +2079,9 @@ class App:
             "teleport_main_name": self.teleport_main_name,
             "teleport_alt_name": self.teleport_alt_name,
             "teleport_bidirectional": bool(self.teleport_bidirectional),
+            "auto_accept_party_invite": bool(self.auto_accept_party_var.get()),
+            "auto_accept_teleport_invite": bool(self.auto_accept_teleport_var.get()),
+            "auto_accept_teleport_local_only": bool(self.auto_accept_local_only_var.get()),
             "ui_scale": float(get_ui_scale()),
         })
         if not ok:

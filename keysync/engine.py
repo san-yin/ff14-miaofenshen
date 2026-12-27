@@ -14,7 +14,7 @@ import ctypes.wintypes as wintypes
 from .common import APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, HC_ACTION, HOOKPROC, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2, MSLLHOOKSTRUCT, RAWINPUTDEVICE, RIDEV_INPUTSINK, RID_INPUT, VK_BACK, VK_DELETE, VK_ESCAPE, VK_F10, VK_F12, VK_F9, VK_G, VK_RCONTROL, VK_RMENU, VK_SPACE, WATCHDOG_MIN_RAW_NET, WATCHDOG_WINDOW_SEC, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WNDPROC, analyze_cursor_samples, clip_confined, cursor_showing, describe_hwnd, diag_log, enumerate_ffxiv_windows, format_binding, format_hotkey, force_foreground_window, get_clip_rect, get_fg_capture_hwnd, get_virtual_screen_rect, get_work_area, hotkey_mod_bit, kernel32, post_key_message, release_cursor_clip, release_window_mouse, user32, vk_display_name, window_pid, winmm
 from .config import CALIB_DEFAULT_DEVIATION, HOUSING_MAP_NAMES, HOUSING_TERRITORY_WARDS, _teleport_entry_matches_main, build_ground_macro_text, format_aetherite_entry, normalize_calib_strategy, resolve_fc_house_teleport, resolve_teleport_target_from_teleport_list, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_whitelist
 from .inject import InjectedClient, discover_dinput_vtables
-from .memory import CALIB_BLOCKED_VKS, CALIB_CONNECT_BACKOFF, CALIB_READ_BACKOFF, CALIB_STOP_DIST, CALIB_STUCK_COOLDOWN, CALIB_SWITCH_GRACE, CALIB_TICK, CALIB_TRAIL_GAP, CALIB_TRAIL_MAX_AGE, CALIB_TURN_PIVOT, CALIB_TURN_START, CALIB_TURN_STOP, CALIB_TURN_WALK_ON, FF14Memory, TELEPORT_CLOSE_WAIT, TELEPORT_CONFIRM_RETRIES, TELEPORT_CONFIRM_WAIT, TELEPORT_FAIL_COOLDOWN, TELEPORT_LAND_TIMEOUT, TELEPORT_MENU_TIMEOUT, TELEPORT_NAV_DOWN_VK, TELEPORT_NAV_GAP, TELEPORT_NAV_HOLD, TELEPORT_NAV_OK_VK, TELEPORT_NAV_RETRIES, TELEPORT_NAV_SETTLE, TELEPORT_OPEN_WAIT, TELEPORT_RETRY_GRACE, TELEPORT_SELECTION_TIMEOUT, TELEPORT_STABLE, TELEPORT_TICK, TELEPORT_FLAG_STALE, VK_LEFT, VK_RIGHT, VK_W, _wrap_pi
+from .memory import CALIB_BLOCKED_VKS, CALIB_CONNECT_BACKOFF, CALIB_READ_BACKOFF, CALIB_STOP_DIST, CALIB_STUCK_COOLDOWN, CALIB_SWITCH_GRACE, CALIB_TICK, CALIB_TRAIL_GAP, CALIB_TRAIL_MAX_AGE, CALIB_TURN_PIVOT, CALIB_TURN_START, CALIB_TURN_STOP, CALIB_TURN_WALK_ON, FF14Memory, INVITE_CONFIRM_POLL, INVITE_CONFIRM_RETRIES, INVITE_CONFIRM_VK, INVITE_CONFIRM_WAIT, INVITE_RETRY_GAP, INVITE_SELECT_GAP, INVITE_SELECT_PRESSES, INVITE_SELECT_VK, INVITE_STABLE_READS, INVITE_STATUS_HOLD, INVITE_TICK, TELEPORT_CLOSE_WAIT, TELEPORT_CONFIRM_RETRIES, TELEPORT_CONFIRM_WAIT, TELEPORT_FAIL_COOLDOWN, TELEPORT_LAND_TIMEOUT, TELEPORT_MENU_TIMEOUT, TELEPORT_NAV_DOWN_VK, TELEPORT_NAV_GAP, TELEPORT_NAV_HOLD, TELEPORT_NAV_OK_VK, TELEPORT_NAV_RETRIES, TELEPORT_NAV_SETTLE, TELEPORT_OPEN_WAIT, TELEPORT_RETRY_GRACE, TELEPORT_SELECTION_TIMEOUT, TELEPORT_STABLE, TELEPORT_TICK, TELEPORT_FLAG_STALE, VK_LEFT, VK_RIGHT, VK_W, _wrap_pi, parse_select_yesno_prompt
 from .telemetry import TeleportTelemetry
 
 # 房区同房屋判定：小号传送到部队房的默认落点站在地块外圈（HouseUnit=0xFF/plot=0，实测距大号门口约 10 码），
@@ -41,6 +41,51 @@ def housing_calibration_gate(main_hs_status, main_housing, target_hs_status, tar
     if bool(main_housing.get("indoor")) != bool(target_housing.get("indoor")):
         return False, "室内外不同区域"
     return True, ""
+
+
+def decide_party_invite(sender, target_name, main_name, alt_name):
+    """自动同意队伍邀请规则：仅当接收角色与邀请发起者正好是本地绑定的主/小号两个角色时允许。
+    返回 (allowed, reason)。"""
+    sender = str(sender or "").strip()
+    target = str(target_name or "").strip()
+    main = sanitize_character_name(main_name)
+    alt = sanitize_character_name(alt_name)
+    if not main or not alt or main == alt:
+        return False, "本地绑定主号/小号角色不完整"
+    if target not in (main, alt):
+        return False, "接收角色 %s 不是本地绑定角色" % (target or "未知")
+    other = alt if target == main else main
+    if not sender:
+        return False, "无法读取邀请发起者"
+    if sender != other:
+        return False, "邀请发起者 %s 不是本地另一绑定角色 %s" % (sender, other)
+    return True, "邀请发起者 %s 是本地另一绑定角色" % sender
+
+
+def decide_teleport_invite(target_name, main_name, alt_name, member_names, local_only=False):
+    """自动同意传送邀请规则：弹窗文本不含发起者，只能按队伍成员校验。
+    宽松（默认）：本地另一绑定角色在队伍内即允许（队伍内任何成员的传送邀请都接受）；
+    严格（local_only=True）：仅当队伍里只有本地两个绑定角色时允许。返回 (allowed, reason)。"""
+    target = str(target_name or "").strip()
+    main = sanitize_character_name(main_name)
+    alt = sanitize_character_name(alt_name)
+    if not main or not alt or main == alt:
+        return False, "本地绑定主号/小号角色不完整"
+    if target not in (main, alt):
+        return False, "接收角色 %s 不是本地绑定角色" % (target or "未知")
+    other = alt if target == main else main
+    names = [str(n or "").strip() for n in (member_names or []) if str(n or "").strip()]
+    if not names:
+        return False, "接收角色 %s 当前不在队伍中" % target
+    if target not in names:
+        return False, "接收角色 %s 不在队伍成员列表中" % target
+    if other not in names:
+        return False, "本地另一绑定角色 %s 不在队伍内" % other
+    if local_only:
+        if len(names) != 2 or set(names) != {main, alt}:
+            return False, "严格模式：队伍内还有其他成员（当前 %d 人）" % len(names)
+        return True, "严格模式：队伍仅含本地两个绑定角色"
+    return True, "本地另一绑定角色 %s 在队伍内" % other
 
 
 # -------------------- 同步引擎 --------------------
@@ -82,9 +127,13 @@ class SyncEngine:
         self.hotkey_mods = 0
         self.hotkey_vk = VK_F9
         self._hotkey_down = False
-        # 跟随模式：快捷键（默认 F10）与小号预设宏键（默认 F12）
+        # 跟随模式：快捷键（默认空置，兜底功能）与小号预设宏键（默认 F12）
         self.follow_hotkey_mods = 0
-        self.follow_hotkey_vk = VK_F10
+        self.follow_hotkey_vk = 0
+        # 自动过图：快捷键（默认 F10，开关跨图自动传送）
+        self.teleport_toggle_hotkey_mods = 0
+        self.teleport_toggle_hotkey_vk = VK_F10
+        self._teleport_toggle_down = False
         self.park_hotkey_mods = 0
         self.park_hotkey_vk = VK_G
         self._park_down = False
@@ -92,9 +141,6 @@ class SyncEngine:
         self._park_main_hwnd = None
         self.follow_macro_mods = 0
         self.follow_macro_vk = VK_F12
-        self.test_hotkey_mods = 0
-        self.test_hotkey_vk = 0  # 0 = 未设置
-        self._test_down = False
         self.follow_whitelist = []  # 跟随模式下仍转发给后台的白名单 [(mods, vk)]（空格单键固定放行）
         self.move_keys = list(DEFAULT_MOVE_KEYS)  # 跟随模式下不触发自动切回的移动键（默认 W/S/A/D）
         self.auto_resume = True  # 跟随模式下检测到非白名单非移动键的键盘按下时自动切回完全映射
@@ -127,6 +173,12 @@ class SyncEngine:
         self._teleport_hold = set()
         self.auto_teleporter = None
         self.teleport_status = ""
+        # 自动同意邀请（SelectYesno 弹窗；默认开启，传送邀请默认宽松版）
+        self.auto_accept_party_invite = True
+        self.auto_accept_teleport_invite = True
+        self.auto_accept_teleport_local_only = False
+        self.invite_accepter = None
+        self.invite_status = ""
 
         self._running = False
         self._hook_thread = None
@@ -157,6 +209,8 @@ class SyncEngine:
         self.calibrator.start()
         self.auto_teleporter = AutoTeleporter(self)
         self.auto_teleporter.start()
+        self.invite_accepter = AutoInviteAccepter(self)
+        self.invite_accepter.start()
         self._start_raw_listener()
         self._sync_thread = threading.Thread(target=self._sync_worker_loop, name="keysync-mouse-sync", daemon=True)
         self._sync_thread.start()
@@ -170,6 +224,9 @@ class SyncEngine:
 
     def stop(self):
         self._running = False
+        if self.invite_accepter is not None:
+            self.invite_accepter.stop()
+            self.invite_accepter = None
         if self.auto_teleporter is not None:
             self.auto_teleporter.stop()
             self.auto_teleporter = None
@@ -245,6 +302,13 @@ class SyncEngine:
             except Exception:
                 pass
 
+    def set_auto_accept(self, party_enabled, teleport_enabled, teleport_local_only=False):
+        """自动同意邀请配置（界面线程调用）：队伍邀请 / 传送邀请主开关 + 传送邀请严格模式开关。"""
+        with self.lock:
+            self.auto_accept_party_invite = bool(party_enabled)
+            self.auto_accept_teleport_invite = bool(teleport_enabled)
+            self.auto_accept_teleport_local_only = bool(teleport_local_only)
+
     def begin_teleport_hold(self, hwnd):
         """自动传送开始：只隔离目标窗口 hwnd 的同步输入（键鼠/侧键/视角/校准），其他跟随窗口照常同步；
         传送期间只有自动传送线程向目标窗口代发菜单/导航/确认键，end_teleport_hold 后恢复映射。"""
@@ -315,22 +379,23 @@ class SyncEngine:
             self._ground_warned.clear()
 
     def set_hotkeys(self, hotkey_mods, hotkey_vk, follow_mods, follow_vk, macro_mods, macro_vk,
-                    test_mods=0, test_vk=0, park_mods=0, park_vk=VK_G):
+                    park_mods=0, park_vk=VK_G,
+                    teleport_toggle_mods=0, teleport_toggle_vk=VK_F10):
         with self.lock:
             self.hotkey_mods = hotkey_mods & 7
             self.hotkey_vk = hotkey_vk
             self.follow_hotkey_mods = follow_mods & 7
             self.follow_hotkey_vk = follow_vk
+            self.teleport_toggle_hotkey_mods = teleport_toggle_mods & 7
+            self.teleport_toggle_hotkey_vk = teleport_toggle_vk
             self.park_hotkey_mods = park_mods & 7
             self.park_hotkey_vk = park_vk
             self.follow_macro_mods = macro_mods & 7
             self.follow_macro_vk = macro_vk
-            self.test_hotkey_mods = test_mods & 7
-            self.test_hotkey_vk = test_vk
             self._hotkey_down = False
             self._follow_down = False
+            self._teleport_toggle_down = False
             self._park_down = False
-            self._test_down = False
             self._capture_target = None
             self._capture_up_vk = None
 
@@ -341,7 +406,6 @@ class SyncEngine:
             self._hotkey_down = False
             self._follow_down = False
             self._park_down = False
-            self._test_down = False
             self._held_mods.clear()
 
     def cancel_hotkey_capture(self):
@@ -778,7 +842,7 @@ class SyncEngine:
                             self._hotkey_down = True
                             self.events.put(("toggle",))
                             return 1
-                    if vk == self.follow_hotkey_vk:
+                    if self.follow_hotkey_vk and vk == self.follow_hotkey_vk:
                         if is_up:
                             if self._follow_down:
                                 self._follow_down = False
@@ -786,6 +850,16 @@ class SyncEngine:
                         elif not self._follow_down and self._current_mods() == self.follow_hotkey_mods:
                             self._follow_down = True
                             self.events.put(("toggle_follow",))
+                            return 1
+                    if self.teleport_toggle_hotkey_vk and vk == self.teleport_toggle_hotkey_vk:
+                        if is_up:
+                            if self._teleport_toggle_down:
+                                self._teleport_toggle_down = False
+                                return 1
+                        elif (not self._teleport_toggle_down
+                              and self._current_mods() == self.teleport_toggle_hotkey_mods):
+                            self._teleport_toggle_down = True
+                            self.events.put(("toggle_teleport",))
                             return 1
                     if self.park_hotkey_vk and vk == self.park_hotkey_vk:
                         if is_up:
@@ -802,15 +876,6 @@ class SyncEngine:
                                 self._park_down = True
                                 self.events.put(("toggle_park",))
                                 return 1
-                    if self.test_hotkey_vk and vk == self.test_hotkey_vk:
-                        if is_up:
-                            if self._test_down:
-                                self._test_down = False
-                                return 1
-                        elif not self._test_down and self._current_mods() == self.test_hotkey_mods:
-                            self._test_down = True
-                            self.events.put(("test_key",))
-                            return 1
                     sys_key = wParam in (WM_SYSKEYDOWN, WM_SYSKEYUP) or (
                         ext and vk in (VK_RMENU, VK_RCONTROL)
                     )
@@ -1754,19 +1819,6 @@ class SyncEngine:
         wparam = ((data & 0xFFFF) << 16)
         user32.PostMessageW(hwnd, WM_MOUSEWHEEL, wparam, lparam)
 
-    # ---------- 测试按键 ----------
-    def test_key(self):
-        vk, scan, ext, sys_key = 0x70, 0x3B, False, False  # F1
-        with self.lock:
-            targets = [h for h in self.targets if user32.IsWindow(h)]
-        if not targets:
-            self.log("没有勾选任何 FF14 窗口，无法测试")
-            return
-        self.log("发送测试键 F1 → %d 个窗口" % len(targets))
-        for h in targets:
-            post_key_message(h, vk, scan, ext, sys_key, False)
-            time.sleep(0.02)
-            post_key_message(h, vk, scan, ext, sys_key, True)
 class AutoCalibrator:
     """自动校准：读取主号与跟随者坐标，偏差超阈值时短暂接管跟随者走位纠偏。"""
 
@@ -3364,6 +3416,375 @@ class AutoTeleporter:
                 return
             self.engine.teleport_status = text
             self.engine.events.put(("teleport", text))
+        except Exception:
+            pass
+
+    def _log(self, msg, force=False):
+        self.engine.log(msg)
+
+    def _log_fail(self, msg):
+        now = time.perf_counter()
+        if msg == self._last_fail_text and now - self._last_fail_log < 15.0:
+            return
+        self._last_fail_log = now
+        self._last_fail_text = msg
+        self.engine.log(msg)
+
+
+class AutoInviteAccepter:
+    """自动同意队伍/传送邀请：只读识别 SelectYesno 弹窗 → 规则校验 → 向弹窗所在窗口发送
+    “小键盘 4（左）×2 选中‘是’ → 小键盘 0 确认” → 再读 UI 确认消失；同一弹窗无变化仍开着时重试一次。
+    任何一环读不到/不确定都跳过（fail-closed）；与自动传送隔离、读图、死亡、战斗互斥。"""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self._thread = None
+        self._stop = threading.Event()
+        self._memory = {}
+        self._fail_until = {}
+        self._pending = {}       # hwnd -> {"key": (kind, prompt, target), "count": n}
+        self._sent = {}          # hwnd -> {"key": ..., "at": t, "fail_logged": bool}
+        self._logged_skip = {}   # hwnd -> key
+        self._status_hold_until = 0.0
+        self._last_fail_log = 0.0
+        self._last_fail_text = ""
+
+    # ---------- 生命周期 ----------
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="keysync-autoinvite", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        th = self._thread
+        if th is not None:
+            th.join(2.0)
+        self._thread = None
+        for mem in list(self._memory.values()):
+            try:
+                mem.close()
+            except Exception:
+                pass
+        self._memory.clear()
+        self._fail_until.clear()
+        self._pending.clear()
+        self._sent.clear()
+        self._logged_skip.clear()
+        self._set_status("")
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                self._tick()
+            except Exception as e:
+                self._log_fail("自动同意异常：%s" % e)
+            self._stop.wait(INVITE_TICK)
+
+    def _clear_state(self):
+        self._pending.clear()
+        self._sent.clear()
+        self._logged_skip.clear()
+        self._status_hold_until = 0.0
+
+    def _prune(self, targets):
+        tset = set(targets)
+        for d in (self._pending, self._sent, self._logged_skip):
+            for h in list(d.keys()):
+                if h not in tset:
+                    d.pop(h, None)
+
+    # ---------- 主逻辑 ----------
+    def _tick(self):
+        eng = self.engine
+        now = time.perf_counter()
+        with eng.lock:
+            party_on = bool(getattr(eng, "auto_accept_party_invite", False))
+            tele_on = bool(getattr(eng, "auto_accept_teleport_invite", False))
+            local_only = bool(getattr(eng, "auto_accept_teleport_local_only", False))
+            targets = [h for h in list(getattr(eng, "targets", ()) or ()) if user32.IsWindow(h)]
+            hold = set(getattr(eng, "_teleport_hold", set()) or set())
+            main_name = sanitize_character_name(getattr(eng, "teleport_main_name", ""))
+            alt_name = sanitize_character_name(getattr(eng, "teleport_alt_name", ""))
+        if not party_on and not tele_on:
+            self._clear_state()
+            self._set_status("")
+            return
+        self._prune(targets)
+        if not main_name or not alt_name or main_name == alt_name:
+            self._pending.clear()
+            self._set_idle("自动同意待命：请先在自动传送设置中绑定主号和小号角色名", now)
+            return
+        win = {}
+        for h in targets:
+            snap = self._snapshot(h)
+            if not snap or not snap.get("ok"):
+                continue
+            nm = str(snap.get("name") or "").strip()
+            if nm in (main_name, alt_name) and nm not in win:
+                win[nm] = (h, snap)
+        missing = [nm for nm in (main_name, alt_name) if nm not in win]
+        if missing:
+            self._pending.clear()
+            self._set_idle("自动同意待命：未找到绑定角色（%s；需两个角色窗口在线并已勾选）" % "、".join(missing), now)
+            return
+        if hold:
+            self._pending.clear()
+            self._sent.clear()
+            self._set_idle("自动同意暂停：自动传送进行中", now)
+            return
+        for target_name in (main_name, alt_name):
+            h, snap = win[target_name]
+            other_name = alt_name if target_name == main_name else main_name
+            _other_h, other_snap = win[other_name]
+            self._check_window(h, snap, target_name, other_snap, other_name,
+                               main_name, alt_name, party_on, tele_on, local_only)
+        if time.perf_counter() >= self._status_hold_until:
+            self._set_status("自动同意待命中（队伍邀请：%s · 传送邀请：%s%s）" % (
+                "开" if party_on else "关", "开" if tele_on else "关",
+                " · 仅本地角色" if (tele_on and local_only) else ""))
+
+    def _check_window(self, hwnd, snap, target_name, other_snap, other_name,
+                      main_name, alt_name, party_on, tele_on, local_only):
+        now = time.perf_counter()
+        yesno = self._yesno_for(hwnd)
+        if not isinstance(yesno, dict) or not yesno.get("available"):
+            self._pending.pop(hwnd, None)
+            if isinstance(yesno, dict) and yesno.get("available") is False:
+                self._set_idle("自动同意待命：无法读取弹窗状态（安全不按）", now)
+            return
+        if not yesno.get("open"):
+            self._pending.pop(hwnd, None)
+            self._sent.pop(hwnd, None)
+            self._logged_skip.pop(hwnd, None)
+            return
+        prompt = str(yesno.get("prompt") or "").strip()
+        if not prompt:
+            self._pending.pop(hwnd, None)
+            self._set_decision_status("自动同意待命：无法读取弹窗文本（安全不按）", now)
+            return
+        parsed = parse_select_yesno_prompt(prompt)
+        kind = parsed.get("kind")
+        if kind not in ("party", "teleport"):
+            self._pending.pop(hwnd, None)
+            return
+        if kind == "party" and not party_on:
+            self._pending.pop(hwnd, None)
+            self._skip_once(hwnd, (kind, prompt), "自动同意跳过：自动同意队伍邀请已关闭", now)
+            return
+        if kind == "teleport" and not tele_on:
+            self._pending.pop(hwnd, None)
+            self._skip_once(hwnd, (kind, prompt), "自动同意跳过：自动同意传送邀请已关闭", now)
+            return
+        block = self._busy_reason(snap, "接收角色 %s" % target_name)
+        if not block:
+            block = self._busy_reason(other_snap, "本地另一角色 %s" % other_name)
+        if block:
+            self._pending.pop(hwnd, None)
+            self._skip_once(hwnd, (kind, prompt), "自动同意跳过：" + block, now)
+            return
+        if kind == "party":
+            allowed, reason = decide_party_invite(parsed.get("sender"), target_name, main_name, alt_name)
+        else:
+            party = self._party_for(hwnd)
+            if not isinstance(party, dict) or not party.get("available"):
+                allowed, reason = False, "无法读取队伍信息（安全不按）"
+            elif not party.get("in_party"):
+                allowed, reason = False, "接收角色 %s 当前不在队伍中" % target_name
+            else:
+                names = [m.get("name") for m in party.get("members", []) if isinstance(m, dict)]
+                allowed, reason = decide_teleport_invite(target_name, main_name, alt_name, names, local_only)
+        if not allowed:
+            self._pending.pop(hwnd, None)
+            self._skip_once(hwnd, (kind, prompt), "自动同意跳过：%s" % reason, now)
+            return
+        key = (kind, prompt, target_name)
+        sent = self._sent.get(hwnd)
+        if sent is not None and sent.get("key") == key:
+            return
+        rec = self._pending.get(hwnd)
+        if not rec or rec.get("key") != key:
+            rec = {"key": key, "count": 1}
+            self._pending[hwnd] = rec
+        else:
+            rec["count"] += 1
+        if rec["count"] < INVITE_STABLE_READS:
+            return
+        self._send_confirm(hwnd, key, target_name, kind, parsed, reason)
+
+    def _send_confirm(self, hwnd, key, target_name, kind, parsed, reason):
+        """发送“左方向键 ×N → 确认键”；同一弹窗仍开着且无变化时重试，弹窗变成别的确认框则立即停止。"""
+        self._pending.pop(hwnd, None)
+        orig_prompt = str(parsed.get("prompt") or "").strip()
+        for attempt in range(INVITE_CONFIRM_RETRIES + 1):
+            posted = True
+            for _i in range(INVITE_SELECT_PRESSES):
+                if not self._tap(hwnd, INVITE_SELECT_VK):
+                    posted = False
+                    break
+                time.sleep(INVITE_SELECT_GAP)
+            if posted:
+                posted = self._tap(hwnd, INVITE_CONFIRM_VK)
+            if not posted:
+                self._sent[hwnd] = {"key": key, "at": time.perf_counter(), "fail_logged": True}
+                msg = "自动同意失败：无法向窗口发送选择/确认键（%s）" % target_name
+                self._set_decision_status(msg, time.perf_counter())
+                self._log(msg, force=True)
+                return False
+            deadline = time.perf_counter() + INVITE_CONFIRM_WAIT
+            closed = False
+            changed = False
+            while time.perf_counter() < deadline:
+                st = self._yesno_for(hwnd)
+                if isinstance(st, dict) and st.get("available"):
+                    if not st.get("open"):
+                        closed = True
+                        break
+                    prompt2 = str(st.get("prompt") or "").strip()
+                    if prompt2 and orig_prompt and prompt2 != orig_prompt:
+                        changed = True
+                        break
+                time.sleep(INVITE_CONFIRM_POLL)
+            if closed:
+                self._sent.pop(hwnd, None)
+                if kind == "party":
+                    msg = "自动同意队伍邀请：已同意 %s 的入队邀请（接收角色 %s；%s）" % (
+                        parsed.get("sender") or "?", target_name, reason)
+                else:
+                    msg = "自动同意传送邀请：已同意前往 %s 的传送邀请（接收角色 %s；%s）" % (
+                        parsed.get("destination") or "?", target_name, reason)
+                self._set_decision_status(msg, time.perf_counter())
+                self._log(msg, force=True)
+                return True
+            if changed:
+                break
+            if attempt < INVITE_CONFIRM_RETRIES:
+                time.sleep(INVITE_RETRY_GAP)
+        self._sent[hwnd] = {"key": key, "at": time.perf_counter(), "fail_logged": True}
+        msg = ("自动同意失败：已发送选择/确认键但弹窗未消失（%s；请检查游戏“确定操作”键位是否为小键盘 0、选择键是否为小键盘 4）"
+               % target_name)
+        self._set_decision_status(msg, time.perf_counter())
+        self._log(msg, force=True)
+        return False
+
+    @staticmethod
+    def _busy_reason(snap, label):
+        if not isinstance(snap, dict) or not snap.get("ok"):
+            return "%s 状态无法读取（安全不按）" % label
+        if not snap.get("loaded"):
+            return "%s 正在读图/地图未就绪" % label
+        if snap.get("dead"):
+            return "%s 已死亡" % label
+        if snap.get("in_combat"):
+            return "%s 正在战斗中" % label
+        return ""
+
+    def _tap(self, hwnd, vk):
+        if not user32.IsWindow(hwnd):
+            return False
+        scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
+        ext = vk in (0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x90, 0x2C, 0x91)
+        try:
+            ok = post_key_message(hwnd, vk, scan, ext, False, False)
+            time.sleep(TELEPORT_NAV_HOLD)
+            post_key_message(hwnd, vk, scan, ext, False, True)
+            time.sleep(TELEPORT_NAV_GAP)
+            return bool(ok)
+        except Exception:
+            return False
+
+    # ---------- 只读内存访问 ----------
+    def _yesno_for(self, hwnd):
+        mem = self._memory_for(hwnd)
+        if mem is None:
+            return None
+        try:
+            return mem.select_yesno_state()
+        except Exception:
+            return None
+
+    def _party_for(self, hwnd):
+        mem = self._memory_for(hwnd)
+        if mem is None:
+            return None
+        try:
+            return mem.party_state()
+        except Exception:
+            return None
+
+    def _snapshot(self, hwnd):
+        mem = self._memory_for(hwnd)
+        if mem is None:
+            return None
+        try:
+            return mem.snapshot()
+        except Exception as e:
+            self._log_fail("自动同意：读取角色/地图失败：%s" % e)
+            try:
+                mem.close()
+            except Exception:
+                pass
+            pid = getattr(mem, "pid", None)
+            if pid:
+                self._memory.pop(pid, None)
+                self._fail_until[pid] = time.perf_counter() + 3.0
+            return None
+
+    def _memory_for(self, hwnd):
+        pid = window_pid(hwnd)
+        if not pid:
+            return None
+        mem = self._memory.get(pid)
+        if mem is not None:
+            return mem
+        now = time.perf_counter()
+        until = self._fail_until.get(pid)
+        if until is not None and now < until:
+            return None
+        mem = None
+        try:
+            mem = FF14Memory(pid)
+            mem.prepare()
+            self._memory[pid] = mem
+            self._fail_until.pop(pid, None)
+            self.engine.log("自动同意：已连接游戏进程 PID %d（只读弹窗/队伍信息，不写游戏内存）" % pid)
+            return mem
+        except Exception as e:
+            if mem is not None:
+                try:
+                    mem.close()
+                except Exception:
+                    pass
+            self._fail_until[pid] = time.perf_counter() + 15.0
+            self._log_fail("自动同意：连接 PID %d 失败：%s（15 秒后重试）" % (pid, e))
+            return None
+
+    # ---------- 输出 ----------
+    def _skip_once(self, hwnd, key, msg, now):
+        self._set_decision_status(msg, now)
+        full_key = (key, msg)
+        if self._logged_skip.get(hwnd) == full_key:
+            return
+        self._logged_skip[hwnd] = full_key
+        self._log(msg, force=True)
+
+    def _set_decision_status(self, text, now):
+        self._status_hold_until = max(self._status_hold_until, now + INVITE_STATUS_HOLD)
+        self._set_status(text)
+
+    def _set_idle(self, text, now):
+        if now < self._status_hold_until:
+            return
+        self._set_status(text)
+
+    def _set_status(self, text):
+        try:
+            if text == getattr(self.engine, "invite_status", None):
+                return
+            self.engine.invite_status = text
+            self.engine.events.put(("invite", text))
         except Exception:
             pass
 

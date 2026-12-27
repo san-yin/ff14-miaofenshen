@@ -80,6 +80,25 @@ OFF_ATK_TREE_LIST_SELECTED_B = 0x140
 OFF_ATK_TREE_LIST_ITEMS = 0x1B0
 ATK_TREE_ITEM_HEADER_MASK = 0x06      # Group | SectionHeader，均不是可选传送目的地
 ATK_TREE_ITEM_READ_OFFSET = 0x43      # 从 type 开始读 3 字节（type/depth/hidden）
+# 队伍成员只读视图：Client::Game::Group::GroupManager（静态对象）+ MainGroup
+# 实测 MainGroup 起始为 GroupManager+0x20；MemberCount 限定有效槽位，其余槽位会残留历史成员数据不可用
+SIG_GROUP_MANAGER = "33 D2 48 8D 0D ?? ?? ?? ?? 33 DB"
+OFF_GROUP_MANAGER_MAIN_GROUP = 0x0020
+GROUP_MAX_MEMBERS = 8
+GROUP_PARTY_MEMBER_SIZE = 0x490
+OFF_GROUP_MEMBER_COUNT = 0x7FDC
+OFF_PARTY_MEMBER_CONTENT_ID = 0x3F8
+OFF_PARTY_MEMBER_NAME = 0x41C
+PARTY_MEMBER_NAME_BYTES = 64
+# 通用确认弹窗 SelectYesno（队伍邀请/传送邀请共用，只读识别）
+ADDON_SELECT_YESNO_NAME = "SelectYesno"
+OFF_ADDON_YESNO_ATK_VALUES = 0x178      # AtkUnitBase.AtkValues：第 0 项为提示文本
+OFF_ADDON_YESNO_CACHED_STRINGS = 0x180  # AtkUnitBase.CachedAtkValueStrings 备用文本来源
+YESNO_TEXT_MAX_BYTES = 512
+PARTY_INVITE_PREFIX = "确定要加入"
+PARTY_INVITE_SUFFIXES = ("的小队吗？", "的小队吗?")
+TELEPORT_INVITE_PREFIX = "要接受前往"
+TELEPORT_INVITE_SUFFIXES = ("的传送邀请吗？", "的传送邀请吗?")
 # Character + 0x1A0 处是 CharacterData：Health +0x0C / MaxHealth +0x10 / Flags +0x34（bit1 = InCombat）
 OFF_CHARACTER_HP = 0x1AC
 OFF_CHARACTER_MAX_HP = 0x1B0
@@ -186,6 +205,47 @@ def decode_housing_record(raw16, indoor):
     }
 
 
+def parse_select_yesno_prompt(text):
+    """解析 SelectYesno 提示文本，只识别队伍邀请与传送邀请；其余一律返回 unknown（调用方不得自动按键）。
+    实测文本：
+    - 队伍邀请：确定要加入希伊·珂琳娜<控制符>白金幻象的小队吗？ → 发起者取前缀后、首个控制符前的名字
+    - 传送邀请：要接受前往“格里达尼亚新街”的传送邀请吗？ → 文本不含发起者，只提取目的地
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return {"kind": "unknown", "reason": "提示文本为空", "prompt": raw}
+    if raw.startswith(PARTY_INVITE_PREFIX):
+        body = None
+        for suf in PARTY_INVITE_SUFFIXES:
+            if raw.endswith(suf):
+                body = raw[len(PARTY_INVITE_PREFIX):-len(suf)]
+                break
+        if body is None:
+            return {"kind": "unknown", "reason": "队伍邀请文本格式不符", "prompt": raw}
+        cut = len(body)
+        for i, ch in enumerate(body):
+            if ord(ch) < 0x20 or ord(ch) == 0x7F:
+                cut = i
+                break
+        sender = body[:cut].strip()
+        if not sender:
+            return {"kind": "unknown", "reason": "无法解析队伍邀请发起者", "prompt": raw}
+        return {"kind": "party", "sender": sender, "prompt": raw}
+    if raw.startswith(TELEPORT_INVITE_PREFIX):
+        dest_raw = None
+        for suf in TELEPORT_INVITE_SUFFIXES:
+            if raw.endswith(suf):
+                dest_raw = raw[len(TELEPORT_INVITE_PREFIX):-len(suf)]
+                break
+        if dest_raw is None:
+            return {"kind": "unknown", "reason": "传送邀请文本格式不符", "prompt": raw}
+        dest = re.sub(r"[\x00-\x1f\x7f]", "", dest_raw).strip().strip("“”\"'")
+        if not dest:
+            return {"kind": "unknown", "reason": "无法解析传送邀请目的地", "prompt": raw}
+        return {"kind": "teleport", "destination": dest, "prompt": raw}
+    return {"kind": "unknown", "reason": "非邀请类确认弹窗", "prompt": raw}
+
+
 def resolve_tree_selection(raw_a, raw_b):
     """校验 AtkComponentTreeList 的两个选中项字段：仅当两者一致且非负时才可信。"""
     try:
@@ -250,6 +310,8 @@ class FF14Memory:
         self.housing_static = 0
         self.housing_manager_ptr = 0
         self.teleport_addon = 0
+        self.group_manager = 0
+        self.select_yesno_addon = 0
         self._tree_layout_cache = None
         self._ready = False
 
@@ -325,6 +387,7 @@ class FF14Memory:
             self.framework_static = cached.get("framework_static", 0)
             self.housing_static = cached.get("housing_static", 0)
             self.housing_manager_ptr = cached.get("housing_manager_ptr", 0)
+            self.group_manager = cached.get("group_manager", 0)
             if not self.housing_static:
                 self._prepare_housing()
             # 轻量校验读取，确认缓存地址仍可读且地图 ID 合理；失败则重新解析
@@ -365,7 +428,13 @@ class FF14Memory:
             self.agent_teleport = 0
             self.framework_static = 0
         self.teleport_addon = 0
+        self.select_yesno_addon = 0
         self._tree_layout_cache = None
+        self.group_manager = 0
+        try:
+            _hg, self.group_manager = self.resolve(SIG_GROUP_MANAGER, 2)
+        except Exception:
+            self.group_manager = 0
         self._prepare_housing()
         territory = self.u32(self.game_main + OFF_GAME_MAIN_TERRITORY)
         if not (0 < territory < 100000):
@@ -384,6 +453,7 @@ class FF14Memory:
                     "framework_static": self.framework_static,
                     "housing_static": self.housing_static,
                     "housing_manager_ptr": self.housing_manager_ptr,
+                    "group_manager": self.group_manager,
                 }
 
     def _prepare_housing(self):
@@ -605,6 +675,114 @@ class FF14Memory:
                     "selected_tree_index": None, "list_length": 0,
                     "reason": "读取 Teleport 窗口失败：%s" % e}
 
+    # ---------- SelectYesno 确认弹窗（只读识别，不发送输入） ----------
+    def _find_yesno_addon(self):
+        ptrs = self._loaded_addon_ptrs()
+        if self.select_yesno_addon and self.select_yesno_addon in ptrs:
+            return self.select_yesno_addon
+        self.select_yesno_addon = 0
+        for ptr in ptrs:
+            if self._addon_name(ptr) == ADDON_SELECT_YESNO_NAME:
+                self.select_yesno_addon = ptr
+                return ptr
+        return 0
+
+    def _read_cstring(self, addr, max_len=YESNO_TEXT_MAX_BYTES):
+        if not addr:
+            return ""
+        try:
+            raw = self.read(addr, max_len)
+        except OSError:
+            return ""
+        part = raw.split(b"\x00", 1)[0]
+        if not part:
+            return ""
+        return part.decode("utf-8", "replace").strip()
+
+    def _read_yesno_prompt(self, addon):
+        """读取弹窗提示文本：优先 AtkValues[0]（String/ConstString/ManagedString），失败回退 CachedAtkValueStrings。"""
+        try:
+            values = self.ptr(addon + OFF_ADDON_YESNO_ATK_VALUES)
+            if values:
+                vtype = self.u32(values)
+                if (vtype & 0x0F) in (0x8, 0xA):  # String / ManagedString / ConstString
+                    text = self._read_cstring(self.ptr(values + 8))
+                    if text:
+                        return text
+        except Exception:
+            pass
+        try:
+            begin, end = struct.unpack(
+                "<QQ", self.read(addon + OFF_ADDON_YESNO_CACHED_STRINGS, 16))
+            if begin and end > begin and (end - begin) <= 0x1000:
+                text = self._read_cstring(self.ptr(begin))
+                if text:
+                    return text
+        except Exception:
+            pass
+        return ""
+
+    def select_yesno_state(self):
+        """只读读取 SelectYesno 弹窗可见性与提示文本；读不到/字段异常返回 available=False，调用方必须 fail-closed。"""
+        if not self._ready:
+            try:
+                self.prepare()
+            except Exception:
+                return {"available": False, "open": None, "prompt": "", "reason": "FF14 内存未就绪"}
+        try:
+            addon = self._find_yesno_addon()
+        except Exception as e:
+            return {"available": False, "open": None, "prompt": "", "reason": "无法读取 AddonManager：%s" % e}
+        if not addon:
+            return {"available": True, "open": False, "prompt": "", "reason": "SelectYesno addon not loaded"}
+        try:
+            flags = self.u32(addon + OFF_ATK_UNIT_FLAGS)
+            vis = (flags >> ATK_UNIT_VISIBILITY_SHIFT) & ATK_UNIT_VISIBILITY_MASK
+            if not (vis & ATK_UNIT_VISIBLE_BIT):
+                return {"available": True, "open": False, "prompt": "", "reason": "SelectYesno addon hidden"}
+            prompt = self._read_yesno_prompt(addon)
+            if not prompt:
+                return {"available": True, "open": True, "prompt": "",
+                        "reason": "无法读取 SelectYesno 提示文本"}
+            return {"available": True, "open": True, "prompt": prompt, "reason": ""}
+        except Exception as e:
+            return {"available": False, "open": None, "prompt": "", "reason": "读取 SelectYesno 失败：%s" % e}
+
+    # ---------- 队伍成员（只读 GroupManager.MainGroup） ----------
+    def party_state(self):
+        """只读读取当前队伍成员；按 MemberCount 限定有效槽位（未使用槽位会残留历史成员，必须忽略）。
+        返回 {"available": bool, "in_party": bool|None, "member_count": int, "members": [{"name","content_id"}], "reason"}。"""
+        if not self._ready:
+            try:
+                self.prepare()
+            except Exception:
+                return {"available": False, "in_party": None, "member_count": 0,
+                        "members": [], "reason": "FF14 内存未就绪"}
+        if not self.group_manager:
+            return {"available": False, "in_party": None, "member_count": 0,
+                    "members": [], "reason": "GroupManager 地址不可用"}
+        try:
+            mg = self.group_manager + OFF_GROUP_MANAGER_MAIN_GROUP
+            count = self.read(mg + OFF_GROUP_MEMBER_COUNT, 1)[0]
+            if count > GROUP_MAX_MEMBERS:
+                return {"available": False, "in_party": None, "member_count": int(count),
+                        "members": [], "reason": "队伍成员数量异常（%d）" % count}
+            members = []
+            for i in range(count):
+                base = mg + i * GROUP_PARTY_MEMBER_SIZE
+                cid = struct.unpack("<Q", self.read(base + OFF_PARTY_MEMBER_CONTENT_ID, 8))[0]
+                raw_name = self.read(base + OFF_PARTY_MEMBER_NAME, PARTY_MEMBER_NAME_BYTES)
+                name = raw_name.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+                if not name or not cid:
+                    return {"available": False, "in_party": None, "member_count": int(count),
+                            "members": [], "reason": "队伍成员数据不完整（槽位 %d）" % i}
+                members.append({"name": name, "content_id": int(cid)})
+            return {"available": True, "in_party": count >= 2, "member_count": int(count),
+                    "members": members, "reason": ""}
+        except Exception as e:
+            return {"available": False, "in_party": None, "member_count": 0,
+                    "members": [], "reason": "读取队伍信息失败：%s" % e}
+
     # ---------- 住宅区/房屋门牌（只读 HousingManager，室外/室内通用） ----------
     def housing_lookup(self):
         """三态住宅探测：返回 (status, state)：
@@ -751,6 +929,18 @@ TELEPORT_CONFIRM_RETRIES = 1     # 确认后未开始传送时最多补按确认
 TELEPORT_LAND_TIMEOUT = 30.0     # 等待落地校验超时（秒）
 TELEPORT_NAV_DOWN_VK = 0x62      # 小键盘 2
 TELEPORT_NAV_OK_VK = 0x60        # 小键盘 0
+# 自动同意邀请（SelectYesno）：只读识别 → 校验 → 单次确认 → 再读 UI 确认消失
+INVITE_TICK = 0.3                # 轮询周期（秒）
+INVITE_STABLE_READS = 2          # 连续读到同一可处理弹窗的次数（防半更新文本误判）
+INVITE_SELECT_VK = 0x64          # 小键盘 4（左）：实机确认需按两次才能把焦点从默认切到“是”
+INVITE_SELECT_PRESSES = 2        # 选择键次数（实测 1 次仍落在“否”，2 次选中“是”）
+INVITE_CONFIRM_VK = TELEPORT_NAV_OK_VK  # 游戏默认“确定操作”键：小键盘 0
+INVITE_SELECT_GAP = 0.25         # 相邻按键间隔（秒）
+INVITE_CONFIRM_WAIT = 1.2        # 发送确认键后等待弹窗消失的上限（秒）
+INVITE_CONFIRM_RETRIES = 1       # 同一弹窗仍开着且无变化时的重试次数（防后台按键被吞）
+INVITE_RETRY_GAP = 0.4           # 重试前等待（秒）
+INVITE_CONFIRM_POLL = 0.08       # 等待弹窗消失时的轮询间隔（秒）
+INVITE_STATUS_HOLD = 5.0         # 同意/跳过状态行保留时长（秒）
 
 
 def get_last_detected_character_names():

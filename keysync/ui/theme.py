@@ -51,6 +51,7 @@ UI_LOG_COUNT = "#fb923c"
 UI_FONT = "Microsoft YaHei UI"
 UI_MONO = "Consolas"
 UI_FONT_TITLE = (UI_FONT, 15, "bold")
+UI_FONT_SECTION_TITLE = (UI_FONT, 12, "bold")   # 主窗口分区/卡片小标题（比正文 10 大一档）
 UI_FONT_CARD_TITLE = (UI_FONT, 10, "bold")
 UI_FONT_BODY = (UI_FONT, 10)
 UI_FONT_SMALL = (UI_FONT, 9)

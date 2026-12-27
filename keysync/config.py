@@ -20,14 +20,13 @@ def sanitize_ui_scale(value):
 def default_config():
     return {
         "hotkey_mods": 0, "hotkey_vk": VK_F9,
-        "follow_hotkey_mods": 0, "follow_hotkey_vk": VK_F10,
+        "follow_hotkey_mods": 0, "follow_hotkey_vk": 0,
         "park_hotkey_mods": 0, "park_hotkey_vk": VK_G,
         "follow_macro_mods": 0, "follow_macro_vk": VK_F12,
-        "test_hotkey_mods": 0, "test_hotkey_vk": 0,
+        "teleport_toggle_hotkey_mods": 0, "teleport_toggle_hotkey_vk": VK_F10,
         "follow_whitelist": [],
         "move_keys": list(DEFAULT_MOVE_KEYS),
         "auto_resume": True,
-        "follow_tip_dismissed": False,
         "ground_macros": [],
         "ui_scale": 1.0,
         "calib_enabled": True,
@@ -43,6 +42,9 @@ def default_config():
         "teleport_main_name": "",
         "teleport_alt_name": "",
         "teleport_bidirectional": True,
+        "auto_accept_party_invite": True,
+        "auto_accept_teleport_invite": True,
+        "auto_accept_teleport_local_only": False,
     }
 
 
@@ -813,13 +815,20 @@ def load_config_with_issues():
             ("follow_hotkey_mods", "follow_hotkey_vk"),
             ("park_hotkey_mods", "park_hotkey_vk"),
             ("follow_macro_mods", "follow_macro_vk"),
-            ("test_hotkey_mods", "test_hotkey_vk"),
+            ("teleport_toggle_hotkey_mods", "teleport_toggle_hotkey_vk"),
         ):
             _load_hotkey_pair(d, cfg, issues, mkey, vkey)
         if cfg["hotkey_vk"] and (cfg["hotkey_mods"], cfg["hotkey_vk"]) == (
                 cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]):
-            cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"] = 0, VK_F10
-            issues.append("警告：跟随模式快捷键与开始/停止同步冲突，已恢复默认 F10")
+            cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"] = 0, 0
+            issues.append("警告：跟随模式快捷键与开始/停止同步冲突，已恢复默认空置")
+        # 迁移：跟随模式旧默认 F10 已让给「自动过图」，旧配置里的 follow=F10 自动清空，避免与自动过图抢键
+        if (cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]) == (0, VK_F10):
+            cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"] = 0, 0
+        if cfg["follow_hotkey_vk"] and (cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]) == (
+                cfg["teleport_toggle_hotkey_mods"], cfg["teleport_toggle_hotkey_vk"]):
+            cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"] = 0, 0
+            issues.append("警告：跟随模式快捷键与自动过图冲突，已恢复默认空置")
         wl = d.get("follow_whitelist", [])
         if isinstance(wl, list):
             cfg["follow_whitelist"] = sanitize_whitelist(wl)
@@ -829,8 +838,10 @@ def load_config_with_issues():
             cfg["move_keys"] = sanitize_move_keys(d["move_keys"])
         elif "move_keys" in d:
             issues.append("警告：配置项 move_keys 类型错误，已使用默认值")
-        for key in ("auto_resume", "follow_tip_dismissed", "calib_enabled", "auto_start_sync",
-                    "teleport_auto", "teleport_bidirectional"):
+        for key in ("auto_resume", "calib_enabled", "auto_start_sync",
+                    "teleport_auto", "teleport_bidirectional",
+                    "auto_accept_party_invite", "auto_accept_teleport_invite",
+                    "auto_accept_teleport_local_only"):
             if isinstance(d.get(key), bool):
                 cfg[key] = d[key]
             elif key in d:
@@ -882,7 +893,6 @@ def load_config_with_issues():
                 (cfg["hotkey_mods"], cfg["hotkey_vk"]),
                 (cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]),
                 (cfg["follow_macro_mods"], cfg["follow_macro_vk"]),
-                (cfg["test_hotkey_mods"], cfg["test_hotkey_vk"]),
                 (cfg["teleport_mods"], cfg["teleport_vk"]),
             ]
             others += [(0, vk) for vk in cfg["move_keys"] if vk]

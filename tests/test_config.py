@@ -9,7 +9,8 @@ from keysync import config
 def test_default_config_defaults():
     cfg = config.default_config()
     assert cfg["hotkey_vk"] == config.VK_F9
-    assert cfg["follow_hotkey_vk"] == config.VK_F10
+    assert cfg["follow_hotkey_vk"] == 0  # 跟随模式默认空置（兜底功能）
+    assert cfg["teleport_toggle_hotkey_vk"] == config.VK_F10  # 自动过图默认 F10
     assert cfg["follow_macro_vk"] == config.VK_F12
     assert cfg["park_hotkey_vk"] == config.VK_G
     assert cfg["move_keys"] == [0x57, 0x53, 0x41, 0x44]
@@ -249,7 +250,7 @@ def test_load_config_follow_hotkey_conflict_is_reported(monkeypatch, tmp_path):
     }), encoding="utf-8")
     cfg, issues = config.load_config_with_issues()
     assert (cfg["hotkey_mods"], cfg["hotkey_vk"]) == (1, 0x47)
-    assert (cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]) == (0, config.VK_F10)
+    assert (cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]) == (0, 0)
     assert cfg["ui_scale"] == 0.8
     assert any("跟随模式快捷键" in s for s in issues)
 

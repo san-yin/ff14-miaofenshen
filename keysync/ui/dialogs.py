@@ -7,7 +7,7 @@ import queue
 import threading
 import tkinter as tk
 
-from ..common import DEFAULT_MOVE_KEYS, FOLLOW_MACRO_COPY_HINT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, VK_BACK, VK_DELETE, VK_G, VK_SPACE, clear_window_layered_style, format_binding, format_hotkey, format_wl_entry, get_work_area, guard_iconic_repaint_flash, normalize_wl_entry, scale_px, vk_display_name
+from ..common import DEFAULT_MOVE_KEYS, FOLLOW_MACRO_COPY_HINT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, VK_BACK, VK_DELETE, VK_F10, VK_G, VK_SPACE, clear_window_layered_style, format_binding, format_hotkey, format_wl_entry, get_work_area, guard_iconic_repaint_flash, normalize_wl_entry, scale_px, vk_display_name
 from ..config import AETHERITE_CATALOG, HOUSING_SLOTS, HOUSING_WARDS, HOUSING_WARD_TO_MAP, build_ground_macro_template, build_housing_from_teleport_list, default_config, default_ground_slot, normalize_ground_placeholder, normalize_move_key, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profile, sanitize_teleport_profiles, sanitize_whitelist
 from ..memory import detect_ffxiv_character_names, get_last_detected_character_names, read_character_teleport_data, read_teleport_data_for_names
 from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FAINT, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_CARD_TITLE, UI_FONT_SMALL, UI_INPUT_BG, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SPACE_SM, UI_SUCCESS, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_TEXT, UI_TIP_BG, UI_TIP_BORDER, UI_WARN, UI_WARN_DARK
@@ -49,11 +49,11 @@ class KeySettingsDialog:
         ("follow", "跟随模式", "主号按此键进入/退出跟随模式；主界面「跟随模式」按钮显示同一快捷键。"),
         ("park", "定点留守", "主号在前台按此键冻结/恢复所有跟随窗口的移动键与方向键转发；技能、跳跃、修饰键、鼠标侧键、鼠标视角/滚轮与场地技能宏照常同步，自动校准与自动传送暂停，主号照常操作。默认 G。"),
         ("macro", "跟随宏键", "先在游戏里用小号建宏并绑定按键，点「复制宏」可直接粘贴；再把这里录制为与游戏内宏相同的按键（主号不要绑该宏）。"),
-        ("test", "发送测试键", "未绑定显示“未设置”；绑定后按下会向所有已勾选窗口发送一次 F1 测试键。"),
+        ("teleport_toggle", "自动过图", "按此键开/关跨图自动传送（默认 F10）。"),
         ("teleport", "传送菜单键", "先在游戏里把通用技能「传送」拖到小号热键栏并绑定一个按键，再在这里录制相同按键；跨图自动传送时用它打开小号传送界面。"),
     ]
 
-    def __init__(self, app, initial_tab="basic"):
+    def __init__(self, app, initial_tab="basic", container=None, top=None):
         self.app = app
         self.engine = app.engine
         self.draft = {
@@ -61,7 +61,8 @@ class KeySettingsDialog:
             "follow": [app.follow_hotkey_mods, app.follow_hotkey_vk],
             "park": [getattr(app, "park_hotkey_mods", 0), getattr(app, "park_hotkey_vk", VK_G)],
             "macro": [app.follow_macro_mods, app.follow_macro_vk],
-            "test": [app.test_hotkey_mods, app.test_hotkey_vk],
+            "teleport_toggle": [getattr(app, "teleport_toggle_hotkey_mods", 0),
+                                getattr(app, "teleport_toggle_hotkey_vk", VK_F10)],
             "teleport": [getattr(app, "teleport_mods", 0), getattr(app, "teleport_vk", 0)],
             "wl": self._pad_wl(app.follow_whitelist),
             "move": self._pad_move(app.move_keys),
@@ -85,22 +86,30 @@ class KeySettingsDialog:
         self._closed = False
         self._uniform_content_h = None
         self._fit_geometry = None
-        self.top = tk.Toplevel(app.root)
-        guard_iconic_repaint_flash(self.top)
-        self._alpha_hidden = _hide_window_for_first_layout(self.top)
-        self.top.title("键位设置")
-        self.top.configure(bg=UI_BG)
-        self.top.resizable(True, True)
-        self.top.transient(app.root)
-        self.top.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self._embedded = container is not None
+        self._container = container
+        if self._embedded:
+            # 内嵌进设置窗口：不创建独立 Toplevel，内容建在传入的 container 里
+            self.top = top if top is not None else app.root
+            self._alpha_hidden = False
+        else:
+            self.top = tk.Toplevel(app.root)
+            guard_iconic_repaint_flash(self.top)
+            self._alpha_hidden = _hide_window_for_first_layout(self.top)
+            self.top.title("键位设置")
+            self.top.configure(bg=UI_BG)
+            self.top.resizable(True, True)
+            self.top.transient(app.root)
+            self.top.protocol("WM_DELETE_WINDOW", self._on_cancel)
         self._build()
         self._refresh()
         self._switch_tab(initial_tab)
-        try:
-            self._fit_dialog(initial_tab, measure=False)
-            self.top.after(20, self._finish_open)
-        except Exception:
-            pass
+        if not self._embedded:
+            try:
+                self._fit_dialog(initial_tab, measure=False)
+                self.top.after(20, self._finish_open)
+            except Exception:
+                pass
 
     def _finish_open(self):
         """在透明隐藏状态下完成页签真实内容测量与最终几何设置，再一次性显示。"""
@@ -241,11 +250,12 @@ class KeySettingsDialog:
 
     def _build(self):
         top = self.top
+        parent = self._container if self._embedded else top
         setup_ttk_styles(top)
-        self.scroll = ScrollFrame(top, bg=UI_BG, autohide_vbar=True)
+        self.scroll = ScrollFrame(parent, bg=UI_BG, autohide_vbar=True)
         self.scroll.pack(fill="both", expand=True)
         try:
-            top.bind("<MouseWheel>", self.scroll.handle_wheel)
+            parent.bind("<MouseWheel>", self.scroll.handle_wheel)
         except Exception:
             pass
         content = self.scroll.body
@@ -458,7 +468,7 @@ class KeySettingsDialog:
                      fill="x", padx=scale_px(20), pady=(scale_px(4), scale_px(10)))
 
         # 固定底部操作栏（内容创建后布局，保证 Tab 顺序与焦点）
-        self.footer = make_dialog_footer(top, before=self.scroll)
+        self.footer = make_dialog_footer(parent, before=self.scroll)
         restore_btn = make_flat_button(self.footer, "恢复默认键位", self._restore_defaults, "quiet",
                                        font=UI_FONT_BODY, padx=10, pady=6)
         restore_btn.pack(side="left")
@@ -471,7 +481,7 @@ class KeySettingsDialog:
                                       font=UI_FONT_BODY, padx=14, pady=7)
         cancel_btn.pack(side="right", padx=(0, 8))
         self._focus_btn(cancel_btn)
-        tk.Frame(top, bg=UI_BORDER, height=1).pack(side="bottom", fill="x",
+        tk.Frame(parent, bg=UI_BORDER, height=1).pack(side="bottom", fill="x",
                                                     padx=scale_px(20), before=self.scroll)
 
     def _switch_tab(self, key):
@@ -824,7 +834,8 @@ class KeySettingsDialog:
         self.draft["follow"] = [dc["follow_hotkey_mods"], dc["follow_hotkey_vk"]]
         self.draft["park"] = [dc["park_hotkey_mods"], dc["park_hotkey_vk"]]
         self.draft["macro"] = [dc["follow_macro_mods"], dc["follow_macro_vk"]]
-        self.draft["test"] = [dc["test_hotkey_mods"], dc["test_hotkey_vk"]]
+        self.draft["teleport_toggle"] = [dc.get("teleport_toggle_hotkey_mods", 0),
+                                        dc.get("teleport_toggle_hotkey_vk", VK_F10)]
         self.draft["teleport"] = [dc.get("teleport_mods", 0), dc.get("teleport_vk", 0)]
         self.draft["wl"] = self._pad_wl(dc.get("follow_whitelist", []))
         self.draft["move"] = self._pad_move(dc.get("move_keys", DEFAULT_MOVE_KEYS))
@@ -844,12 +855,16 @@ class KeySettingsDialog:
             "follow_hotkey_mods": self.draft["follow"][0], "follow_hotkey_vk": self.draft["follow"][1],
             "park_hotkey_mods": self.draft["park"][0], "park_hotkey_vk": self.draft["park"][1],
             "follow_macro_mods": self.draft["macro"][0], "follow_macro_vk": self.draft["macro"][1],
-            "test_hotkey_mods": self.draft["test"][0], "test_hotkey_vk": self.draft["test"][1],
+            "teleport_toggle_hotkey_mods": self.draft["teleport_toggle"][0],
+            "teleport_toggle_hotkey_vk": self.draft["teleport_toggle"][1],
             "teleport_mods": self.draft["teleport"][0], "teleport_vk": self.draft["teleport"][1],
             "follow_whitelist": sanitize_whitelist(self.draft["wl"]),
             "move_keys": sanitize_move_keys(self.draft["move"]),
             "ground_macros": sanitize_ground_macros(self.draft["ground"]),
         })
+        if self._embedded:
+            self._set_status("键位已保存并应用", UI_SUCCESS)
+            return
         self._close()
 
     def _on_cancel(self):
@@ -858,6 +873,8 @@ class KeySettingsDialog:
 
     def _close(self):
         self._closed = True
+        if self._embedded:
+            return
         self.app.key_dialog = None
         try:
             self.top.grab_release()
