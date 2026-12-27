@@ -168,7 +168,6 @@ class KeySettingsDialog:
                 return x, y
 
             cur_w = self.top.winfo_width()
-            cur_h = self.top.winfo_height()
             if cur_w != w:
                 x, y = _center(min_h)
                 self.top.geometry("%dx%d+%d+%d" % (w, min_h, x, y))
