@@ -7,7 +7,7 @@ import queue
 import threading
 import tkinter as tk
 
-from ..common import DEFAULT_MOVE_KEYS, FOLLOW_MACRO_COPY_HINT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, VK_BACK, VK_DELETE, VK_G, VK_SPACE, format_binding, format_hotkey, format_wl_entry, get_work_area, normalize_wl_entry, scale_px, vk_display_name
+from ..common import DEFAULT_MOVE_KEYS, FOLLOW_MACRO_COPY_HINT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, VK_BACK, VK_DELETE, VK_G, VK_SPACE, clear_window_layered_style, format_binding, format_hotkey, format_wl_entry, get_work_area, guard_iconic_repaint_flash, normalize_wl_entry, scale_px, vk_display_name
 from ..config import AETHERITE_CATALOG, HOUSING_SLOTS, HOUSING_WARDS, HOUSING_WARD_TO_MAP, build_ground_macro_template, build_housing_from_teleport_list, default_config, default_ground_slot, normalize_ground_placeholder, normalize_move_key, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profile, sanitize_teleport_profiles, sanitize_whitelist
 from ..memory import detect_ffxiv_character_names, get_last_detected_character_names, read_character_teleport_data, read_teleport_data_for_names
 from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FAINT, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_CARD_TITLE, UI_FONT_SMALL, UI_INPUT_BG, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SPACE_SM, UI_SUCCESS, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_TEXT, UI_TIP_BG, UI_TIP_BORDER, UI_WARN, UI_WARN_DARK
@@ -31,6 +31,7 @@ def _reveal_window_after_layout(win, used_alpha):
     try:
         if used_alpha:
             win.attributes("-alpha", 1.0)
+            clear_window_layered_style(win)
         else:
             win.deiconify()
     except Exception:
@@ -85,6 +86,7 @@ class KeySettingsDialog:
         self._uniform_content_h = None
         self._fit_geometry = None
         self.top = tk.Toplevel(app.root)
+        guard_iconic_repaint_flash(self.top)
         self._alpha_hidden = _hide_window_for_first_layout(self.top)
         self.top.title("键位设置")
         self.top.configure(bg=UI_BG)
@@ -873,6 +875,7 @@ class TeleportSettingsDialog:
     def __init__(self, app):
         self.app = app
         self.top = tk.Toplevel(app.root)
+        guard_iconic_repaint_flash(self.top)
         self._alpha_hidden = _hide_window_for_first_layout(self.top)
         self._closed = False
         self._initializing = True

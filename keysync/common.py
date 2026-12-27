@@ -36,6 +36,52 @@ def release_cursor_clip():
         return False
 
 
+def clear_window_layered_style(win):
+    """清除 Tk 使用 -alpha 后残留的 WS_EX_LAYERED 扩展样式。
+
+    Tk 在 attributes('-alpha', 1.0) 后仍保留 WS_EX_LAYERED（分层窗口），
+    大量子控件窗口在任务栏最小化/恢复时可能出现短暂黑块或重绘异常；
+    恢复为不透明后移除该样式即可回到普通窗口绘制路径。
+    """
+    try:
+        hwnd = int(win.wm_frame(), 16)
+    except Exception:
+        try:
+            hwnd = int(win.winfo_id())
+        except Exception:
+            return False
+    if not hwnd:
+        return False
+    try:
+        u = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            get_long = u.GetWindowLongPtrW
+            set_long = u.SetWindowLongPtrW
+        else:
+            get_long = u.GetWindowLongW
+            set_long = u.SetWindowLongW
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long.restype = ctypes.c_ssize_t
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_long.restype = ctypes.c_ssize_t
+        ex = get_long(hwnd, GWL_EXSTYLE)
+        if not (ex & WS_EX_LAYERED):
+            return False
+        set_long(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED)
+        u.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0,
+                       SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        return True
+    except Exception:
+        return False
+
+
 # -------------------- 程序信息 --------------------
 APP_NAME = "狒狒猫分身"
 APP_VERSION = "v2.8.0"
@@ -347,6 +393,137 @@ class MODULEINFO(ctypes.Structure):
 psapi.GetModuleInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
                                        ctypes.POINTER(MODULEINFO), wintypes.DWORD]
 psapi.GetModuleInformation.restype = wintypes.BOOL
+
+# 顶层窗口最小化/恢复保护：仅拦截图标化与恢复后的极短窗口内的 WM_WINDOWPOSCHANGED
+if ctypes.sizeof(ctypes.c_void_p) == 8:
+    _get_window_long = user32.GetWindowLongPtrW
+    _set_window_long = user32.SetWindowLongPtrW
+else:
+    _get_window_long = user32.GetWindowLongW
+    _set_window_long = user32.SetWindowLongW
+_get_window_long.argtypes = [wintypes.HWND, ctypes.c_int]
+_get_window_long.restype = ctypes.c_void_p
+_set_window_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+_set_window_long.restype = ctypes.c_void_p
+user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
+                                   wintypes.WPARAM, wintypes.LPARAM]
+user32.CallWindowProcW.restype = LRESULT
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+
+_ICONIC_GUARD_REFS = []
+
+
+def suppress_iconic_repaint_flash(win):
+    """抑制 Tk 顶层窗口最小化/恢复时子控件重映射造成的短暂黑块闪烁。
+
+    Tk 处理 TkTopLevel 外层窗口的 WM_WINDOWPOSCHANGED 时会把全部子控件
+    Unmap，恢复后逐个重新 Map；重新映射/重绘期间各子窗口尚未绘制，会
+    短暂显示为黑色或空白块。这里只拦截“图标化/被隐藏时”以及“恢复或
+    重新显示后极短时间窗内”的 WM_WINDOWPOSCHANGED（含主窗口最小化时
+    被系统一并隐藏的所属弹窗），让 Tk 不摘除/重建子控件，保留的窗口
+    表面可直接完整显示；普通移动、缩放消息照常传递。
+    """
+    try:
+        hwnd = int(win.wm_frame(), 16)
+    except Exception:
+        try:
+            hwnd = int(win.winfo_id())
+        except Exception:
+            return False
+    if not hwnd:
+        return False
+    try:
+        if getattr(win, "_iconic_flash_guard_hwnd", None) == hwnd:
+            return True
+    except Exception:
+        pass
+    try:
+        orig = _get_window_long(hwnd, -4)  # GWLP_WNDPROC
+        if not orig:
+            return False
+    except Exception:
+        return False
+
+    WM_WINDOWPOSCHANGED = 0x0047
+    WM_NCDESTROY = 0x0082
+    GWLP_WNDPROC = -4
+    ref = [None]
+    state = {"minimized": False, "swallow_until": 0.0}
+
+    def _proc(h, msg, wp, lp):
+        try:
+            if msg == WM_WINDOWPOSCHANGED:
+                if user32.IsIconic(h) or not user32.IsWindowVisible(h):
+                    state["minimized"] = True
+                    state["swallow_until"] = 0.0
+                    return 0
+                if state["minimized"]:
+                    now = time.monotonic()
+                    if state["swallow_until"] == 0.0 or now < state["swallow_until"]:
+                        state["swallow_until"] = now + 0.3
+                        return 0
+                    state["minimized"] = False
+            elif msg == WM_NCDESTROY:
+                try:
+                    _set_window_long(h, GWLP_WNDPROC, orig)
+                except Exception:
+                    pass
+                try:
+                    if getattr(win, "_iconic_flash_guard_hwnd", None) == h:
+                        win._iconic_flash_guard_hwnd = 0
+                except Exception:
+                    pass
+                try:
+                    _ICONIC_GUARD_REFS.remove(ref[0])
+                except Exception:
+                    pass
+                ref[0] = None
+        except Exception:
+            pass
+        return user32.CallWindowProcW(orig, h, msg, wp, lp)
+
+    try:
+        cb = WNDPROC(_proc)
+        ref[0] = cb
+        _ICONIC_GUARD_REFS.append(cb)
+        prev = _set_window_long(hwnd, GWLP_WNDPROC, ctypes.cast(cb, ctypes.c_void_p))
+        if not prev:
+            try:
+                _ICONIC_GUARD_REFS.remove(cb)
+            except Exception:
+                pass
+            return False
+        try:
+            win._iconic_flash_guard_hwnd = hwnd
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def guard_iconic_repaint_flash(win):
+    """为 Tk 顶层窗口安装最小化/恢复防黑块保护，并在每次重新映射时自动重装。
+
+    Tk 顶层窗口在首次映射（或 withdraw 后 deiconify）时外层窗口句柄会变化，
+    因此绑定 <Map>，等句柄确定后再安装拦截；已映射的窗口立即安装。
+    """
+    try:
+        if not getattr(win, "_iconic_flash_guard_bound", False):
+            def _on_map(e, w=win):
+                if e.widget is w:
+                    suppress_iconic_repaint_flash(w)
+
+            win.bind("<Map>", _on_map, add="+")
+            win._iconic_flash_guard_bound = True
+    except Exception:
+        pass
+    try:
+        if win.winfo_ismapped():
+            suppress_iconic_repaint_flash(win)
+    except Exception:
+        pass
 
 
 # -------------------- 通用工具函数 --------------------

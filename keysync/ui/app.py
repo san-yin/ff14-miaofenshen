@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from datetime import datetime
 
-from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_MACRO_TIP_NEXT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_G, app_dir, detect_dpi, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, user32, vk_display_name
+from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_MACRO_TIP_NEXT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_G, app_dir, clear_window_layered_style, detect_dpi, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, guard_iconic_repaint_flash, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, suppress_iconic_repaint_flash, user32, vk_display_name
 from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profiles, sanitize_teleport_unlocked, sanitize_ui_scale, sanitize_whitelist, save_config
 from ..engine import SyncEngine
 from ..memory import AUTO_START_DELAY_MS
@@ -32,6 +32,8 @@ class App:
         self.root = tk.Tk()
         # 创建后立即隐藏，确保构建界面与布局适配过程完全不可见
         self.root.withdraw()
+        # 首次映射后外层窗口句柄才确定，届时再安装最小化/恢复防黑块保护
+        self.root.bind("<Map>", self._on_root_map_guard, add="+")
         try:
             icon_path = find_icon_path()
             if icon_path:
@@ -271,6 +273,7 @@ class App:
                     splash.destroy()
                     self.root.deiconify()
                     self.root.attributes("-alpha", 1.0)
+                    clear_window_layered_style(self.root)
                     self.root.lift()
                     self.root.focus_force()
                     self._start_engine()
@@ -283,6 +286,7 @@ class App:
                     try:
                         self.root.deiconify()
                         self.root.attributes("-alpha", 1.0)
+                        clear_window_layered_style(self.root)
                         self._start_engine()
                         self.root.after(50, self._poll_events)
                     except Exception:
@@ -301,6 +305,14 @@ class App:
             self.root.after(25, tick)
 
         tick()
+
+    def _on_root_map_guard(self, event):
+        if event.widget is not self.root:
+            return
+        try:
+            suppress_iconic_repaint_flash(self.root)
+        except Exception:
+            pass
 
     def _on_root_mousewheel(self, event):
         try:
@@ -1608,6 +1620,7 @@ class App:
                 pass
             self._guide_modal = None
         top = tk.Toplevel(self.root)
+        guard_iconic_repaint_flash(top)
         top.title("使用说明")
         top.configure(bg=UI_BG)
         try:
