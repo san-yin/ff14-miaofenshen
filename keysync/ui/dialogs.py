@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """模态弹窗：键位设置 KeySettingsDialog 与自动传送设置 TeleportSettingsDialog。"""
 
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import messagebox, ttk
 import tkinter as tk
 
 from ..common import DEFAULT_MOVE_KEYS, FOLLOW_MACRO_COPY_HINT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, VK_BACK, VK_DELETE, VK_G, VK_SPACE, format_binding, format_hotkey, format_wl_entry, get_work_area, normalize_wl_entry, scale_px, vk_display_name
@@ -17,7 +17,7 @@ class KeySettingsDialog:
 
     HOTKEYS = [
         ("toggle", "开始/停止同步", "开启或关闭按键与鼠标同步。"),
-        ("follow", "跟随模式", "主号按此键进入/退出跟随模式；主界面主按钮显示同一快捷键。"),
+        ("follow", "跟随模式", "主号按此键进入/退出跟随模式；主界面「跟随模式」按钮显示同一快捷键。"),
         ("park", "定点留守", "主号在前台按此键冻结/恢复所有跟随窗口：冻结期间不转发键鼠与鼠标视角、不自动校准、不自动传送，主号照常操作。默认 G。"),
         ("macro", "跟随宏键", "先在游戏里用小号建宏并绑定按键，点「复制宏」可直接粘贴；再把这里录制为与游戏内宏相同的按键（主号不要绑该宏）。"),
         ("test", "发送测试键", "未绑定显示“未设置”；绑定后按下会向所有已勾选窗口发送一次 F1 测试键。"),

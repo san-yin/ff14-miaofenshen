@@ -2,8 +2,6 @@
 """keysync.config 配置逻辑测试：默认值、sanitize、原子保存与失败回退、旧配置迁移。"""
 import json
 
-import pytest
-
 from keysync import config
 
 
@@ -169,3 +167,95 @@ def test_load_config_invalid_hotkeys_fall_back_to_defaults(monkeypatch, tmp_path
     assert cfg["hotkey_vk"] == config.VK_F9
     assert cfg["hotkey_mods"] == 0
     assert cfg["follow_macro_vk"] == config.VK_F12
+
+
+# -------------------- 容错读取：坏字段不拖累其他字段，并给出可读告警 --------------------
+def test_load_config_with_issues_missing_file_is_silent(monkeypatch, tmp_path):
+    _patch_dir(monkeypatch, tmp_path)
+    cfg, issues = config.load_config_with_issues()
+    assert cfg == config.default_config()
+    assert issues == []
+
+
+def test_load_config_corrupt_json_reports_and_keeps_file(monkeypatch, tmp_path):
+    _patch_dir(monkeypatch, tmp_path)
+    path = tmp_path / "keysync_config.json"
+    path.write_text("{ broken json", encoding="utf-8")
+    cfg, issues = config.load_config_with_issues()
+    assert cfg == config.default_config()
+    assert len(issues) == 1 and "读取配置文件失败" in issues[0]
+    assert path.read_text(encoding="utf-8") == "{ broken json"  # 不覆盖用户原文件
+
+
+def test_load_config_non_object_reports(monkeypatch, tmp_path):
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text("[1, 2, 3]", encoding="utf-8")
+    cfg, issues = config.load_config_with_issues()
+    assert cfg == config.default_config()
+    assert len(issues) == 1 and "顶层不是 JSON 对象" in issues[0]
+
+
+def test_load_config_bad_hotkey_only_resets_that_pair(monkeypatch, tmp_path):
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text(json.dumps({
+        "hotkey_mods": 1, "hotkey_vk": "not-a-key",
+        "follow_macro_mods": 1, "follow_macro_vk": 0x47,
+        "ui_scale": 0.8,
+    }), encoding="utf-8")
+    cfg, issues = config.load_config_with_issues()
+    assert (cfg["hotkey_mods"], cfg["hotkey_vk"]) == (0, config.VK_F9)
+    # 前面的字段坏掉，后面的字段仍然要读到
+    assert (cfg["follow_macro_mods"], cfg["follow_macro_vk"]) == (1, 0x47)
+    assert cfg["ui_scale"] == 0.8
+    assert any("hotkey_vk" in s and "格式错误" in s for s in issues)
+
+
+def test_load_config_bad_teleport_key_does_not_block_other_fields(monkeypatch, tmp_path):
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text(json.dumps({
+        "teleport_auto": True, "teleport_mods": "oops", "teleport_vk": 0x5A,
+        "ui_scale": 0.9,
+    }), encoding="utf-8")
+    cfg, issues = config.load_config_with_issues()
+    assert cfg["teleport_auto"] is True
+    assert (cfg["teleport_mods"], cfg["teleport_vk"]) == (0, 0)
+    assert cfg["ui_scale"] == 0.9
+    assert any("teleport_mods" in s for s in issues)
+
+
+def test_load_config_wrong_type_fields_are_reported(monkeypatch, tmp_path):
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text(json.dumps({
+        "auto_resume": "yes", "ground_macros": {"bad": 1},
+        "teleport_profiles": [], "follow_whitelist": "bad",
+        "ui_scale": 0.9,
+    }), encoding="utf-8")
+    cfg, issues = config.load_config_with_issues()
+    assert cfg["auto_resume"] is True
+    assert cfg["ground_macros"] == []
+    assert cfg["teleport_profiles"] == {}
+    assert cfg["ui_scale"] == 0.9  # 坏字段后面的合法字段仍生效
+    text = "\n".join(issues)
+    for key in ("auto_resume", "ground_macros", "teleport_profiles", "follow_whitelist"):
+        assert key in text
+
+
+def test_load_config_follow_hotkey_conflict_is_reported(monkeypatch, tmp_path):
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text(json.dumps({
+        "hotkey_mods": 1, "hotkey_vk": 0x47,
+        "follow_hotkey_mods": 1, "follow_hotkey_vk": 0x47,
+        "ui_scale": 0.8,
+    }), encoding="utf-8")
+    cfg, issues = config.load_config_with_issues()
+    assert (cfg["hotkey_mods"], cfg["hotkey_vk"]) == (1, 0x47)
+    assert (cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]) == (0, config.VK_F10)
+    assert cfg["ui_scale"] == 0.8
+    assert any("跟随模式快捷键" in s for s in issues)
+
+
+def test_load_config_legacy_wrapper_returns_dict_only(monkeypatch, tmp_path):
+    _patch_dir(monkeypatch, tmp_path)
+    cfg = config.load_config()
+    assert isinstance(cfg, dict)
+    assert "hotkey_vk" in cfg

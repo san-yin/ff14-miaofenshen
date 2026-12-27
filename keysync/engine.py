@@ -406,7 +406,6 @@ class SyncEngine:
         with self.lock:
             if on:
                 if not self.enabled:
-                    hk = format_hotkey(self.park_hotkey_mods, self.park_hotkey_vk) if self.park_hotkey_vk else "定点留守键"
                     self.log("提示：请先开启同步（%s），再使用定点留守" % (
                         format_hotkey(self.hotkey_mods, self.hotkey_vk) if self.hotkey_vk else "主按钮"))
                     return

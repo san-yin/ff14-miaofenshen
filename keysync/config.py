@@ -324,7 +324,6 @@ def format_aetherite_entry(entry):
     """把可见列表条目格式化为界面/日志文本。"""
     label = entry.get("label") or entry.get("name") or "?"
     zone = entry.get("zone") or ""
-    region = entry.get("region") or ""
     if entry.get("custom"):
         return "%s（住宅条目%s）" % (label, (" · 地图 %s" % entry.get("map_id")) if entry.get("map_id") else "")
     if zone and zone != label:
@@ -506,7 +505,7 @@ def resolve_teleport_target_from_teleport_list(controller_snap, entries):
         try:
             idx = int(info.get("index") or 0)
             aid = int(info.get("aetheryte_id") or 0)
-            terr = int(info.get("territory") or 0)
+            int(info.get("territory") or 0)  # 校验字段仍为整数，非整数条目跳过
         except Exception:
             continue
         cat = AETHERITE_BY_ID.get(aid)
@@ -729,59 +728,89 @@ def format_ground_slot_brief(idx, slot):
         normalize_ground_placeholder(slot.get("placeholder", DEFAULT_GROUND_PLACEHOLDER)), mode)
 
 
-def load_config():
-    cfg = default_config()
+def _load_hotkey_pair(d, cfg, issues, mods_key, vk_key):
+    """读取一组快捷键；坏值只回退这一组，不拖累后面的字段。"""
     try:
-        path = os.path.join(app_dir(), "keysync_config.json")
+        mods = int(d.get(mods_key, cfg[mods_key]))
+        vk = int(d.get(vk_key, cfg[vk_key]))
+    except (TypeError, ValueError, OverflowError):
+        issues.append("警告：配置项 %s / %s 格式错误，已回退默认值" % (mods_key, vk_key))
+        return
+    if mods == 0 and vk == 0:  # 未设置
+        cfg[mods_key] = 0
+        cfg[vk_key] = 0
+    elif _valid_hotkey(mods, vk):
+        cfg[mods_key] = mods
+        cfg[vk_key] = vk
+    else:
+        issues.append("警告：配置项 %s / %s 的值无效，已回退默认值" % (mods_key, vk_key))
+
+
+def load_config_with_issues():
+    """读取配置，返回 (cfg, issues)。缺失文件是首次运行不算问题；坏字段只回退自身并给出可读提示。"""
+    cfg = default_config()
+    issues = []
+    path = os.path.join(app_dir(), "keysync_config.json")
+    try:
         with open(path, "r", encoding="utf-8") as f:
             d = json.load(f)
-        vals = {}
-        for prefix, mkey, vkey in (
-            ("", "hotkey_mods", "hotkey_vk"),
-            ("follow_hotkey_", "follow_hotkey_mods", "follow_hotkey_vk"),
-            ("park_hotkey_", "park_hotkey_mods", "park_hotkey_vk"),
-            ("follow_macro_", "follow_macro_mods", "follow_macro_vk"),
-            ("test_hotkey_", "test_hotkey_mods", "test_hotkey_vk"),
+    except FileNotFoundError:
+        return cfg, issues  # 首次运行尚无配置文件：静默使用默认值
+    except Exception as e:
+        issues.append("警告：读取配置文件失败（%s: %s），已使用默认配置；原文件未改动" % (type(e).__name__, e))
+        return cfg, issues
+    if not isinstance(d, dict):
+        issues.append("警告：配置文件顶层不是 JSON 对象（实际为 %s），已使用默认配置；原文件未改动" % type(d).__name__)
+        return cfg, issues
+    try:
+        for mkey, vkey in (
+            ("hotkey_mods", "hotkey_vk"),
+            ("follow_hotkey_mods", "follow_hotkey_vk"),
+            ("park_hotkey_mods", "park_hotkey_vk"),
+            ("follow_macro_mods", "follow_macro_vk"),
+            ("test_hotkey_mods", "test_hotkey_vk"),
         ):
-            mods = int(d.get(mkey, cfg[mkey]))
-            vk = int(d.get(vkey, cfg[vkey]))
-            if mods == 0 and vk == 0:  # 未设置
-                cfg[mkey] = 0
-                cfg[vkey] = 0
-            elif _valid_hotkey(mods, vk):
-                cfg[mkey] = mods
-                cfg[vkey] = vk
+            _load_hotkey_pair(d, cfg, issues, mkey, vkey)
         if cfg["hotkey_vk"] and (cfg["hotkey_mods"], cfg["hotkey_vk"]) == (
                 cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]):
             cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"] = 0, VK_F10
+            issues.append("警告：跟随模式快捷键与开始/停止同步冲突，已恢复默认 F10")
         wl = d.get("follow_whitelist", [])
         if isinstance(wl, list):
             cfg["follow_whitelist"] = sanitize_whitelist(wl)
+        elif "follow_whitelist" in d:
+            issues.append("警告：配置项 follow_whitelist 类型错误，已使用默认值")
         if isinstance(d.get("move_keys"), (list, tuple)):
             cfg["move_keys"] = sanitize_move_keys(d["move_keys"])
-        if isinstance(d.get("auto_resume"), bool):
-            cfg["auto_resume"] = d["auto_resume"]
-        if isinstance(d.get("follow_tip_dismissed"), bool):
-            cfg["follow_tip_dismissed"] = d["follow_tip_dismissed"]
+        elif "move_keys" in d:
+            issues.append("警告：配置项 move_keys 类型错误，已使用默认值")
+        for key in ("auto_resume", "follow_tip_dismissed", "calib_enabled", "auto_start_sync",
+                    "teleport_auto", "teleport_bidirectional"):
+            if isinstance(d.get(key), bool):
+                cfg[key] = d[key]
+            elif key in d:
+                issues.append("警告：配置项 %s 类型错误，已使用默认值" % key)
         gm = d.get("ground_macros", [])
         if isinstance(gm, list):
             cfg["ground_macros"] = sanitize_ground_macros(gm)
+        elif "ground_macros" in d:
+            issues.append("警告：配置项 ground_macros 类型错误，已使用默认值")
         if "ui_scale" in d:
             cfg["ui_scale"] = sanitize_ui_scale(d.get("ui_scale", 1.0))
-        if isinstance(d.get("calib_enabled"), bool):
-            cfg["calib_enabled"] = d["calib_enabled"]
         if "calib_strategy" in d:
             cfg["calib_strategy"] = normalize_calib_strategy(d.get("calib_strategy"))
         if "calib_deviation" in d:
             cfg["calib_deviation"] = sanitize_calib_deviation(d.get("calib_deviation"))
-        if isinstance(d.get("auto_start_sync"), bool):
-            cfg["auto_start_sync"] = d["auto_start_sync"]
-        if isinstance(d.get("teleport_auto"), bool):
-            cfg["teleport_auto"] = d["teleport_auto"]
-        tp_mods = int(d.get("teleport_mods", 0) or 0)
-        tp_vk = int(d.get("teleport_vk", 0) or 0)
+        try:
+            tp_mods = int(d.get("teleport_mods", 0) or 0)
+            tp_vk = int(d.get("teleport_vk", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            tp_mods, tp_vk = 0, 0
+            issues.append("警告：配置项 teleport_mods / teleport_vk 格式错误，已回退默认值")
         if (tp_mods == 0 and tp_vk == 0) or _valid_hotkey(tp_mods, tp_vk):
             cfg["teleport_mods"], cfg["teleport_vk"] = tp_mods, tp_vk
+        else:
+            issues.append("警告：配置项 teleport_mods / teleport_vk 的值无效，已回退默认值")
         if isinstance(d.get("teleport_unlocked"), list):
             cfg["teleport_unlocked"] = sanitize_teleport_unlocked(d.get("teleport_unlocked"))
         if isinstance(d.get("teleport_housing"), list):
@@ -790,10 +819,10 @@ def load_config():
             cfg["teleport_main_name"] = sanitize_character_name(d.get("teleport_main_name"))
         if "teleport_alt_name" in d:
             cfg["teleport_alt_name"] = sanitize_character_name(d.get("teleport_alt_name"))
-        if isinstance(d.get("teleport_bidirectional"), bool):
-            cfg["teleport_bidirectional"] = d["teleport_bidirectional"]
         if isinstance(d.get("teleport_profiles"), dict):
             cfg["teleport_profiles"] = sanitize_teleport_profiles(d.get("teleport_profiles"))
+        elif "teleport_profiles" in d:
+            issues.append("警告：配置项 teleport_profiles 类型错误，已使用默认值")
         # 旧版配置迁移：把全局 teleport_unlocked/teleport_housing 归到绑定小号角色的 profile
         legacy_unlocked = cfg.get("teleport_unlocked", []) or []
         legacy_housing = cfg.get("teleport_housing", []) or []
@@ -816,8 +845,14 @@ def load_config():
             others += [(s.get("mods", 0), s.get("vk", 0)) for s in cfg["ground_macros"] if s.get("vk")]
             if (park_m, park_v) in others:
                 cfg["park_hotkey_mods"], cfg["park_hotkey_vk"] = 0, 0
-    except Exception:
-        pass
+    except Exception as e:
+        issues.append("警告：解析配置时出现未预期错误（%s: %s）；已保留已读取字段与其余默认值" % (type(e).__name__, e))
+    return cfg, issues
+
+
+def load_config():
+    """兼容旧调用：只返回配置；需要读取告警时用 load_config_with_issues()。"""
+    cfg, _issues = load_config_with_issues()
     return cfg
 
 

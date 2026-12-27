@@ -6,7 +6,7 @@
 - 维护入口（本文件）：基本信息、功能概述、软件原理、打包发布、测试验收、FAQ、文档约定
 - 完整版本历史（v1.0.0 → v2.7.0）：docs/版本历史.md
 - UI 设计与样式规范（改界面前必读）：docs/UI设计规范.md
-- AI 协作规则与索引：AGENTS.md
+- AI 协作规则与维护导航（AI 先读这里，按任务查表）：AGENTS.md
 本文件原「版本历史」与「九、UI 设计与样式规范」正文已迁出，对应位置只留指针，避免同一份内容两处维护。
 
 一、基本信息
@@ -27,6 +27,7 @@ keysync/             核心包：common（Win32/平台基础、缩放状态、�
                      inject（DirectInput hook 与 IAT）/ memory（只读内存）/ engine（同步引擎、自动校准、自动传送）/
                      ui（theme 主题、widgets 组件、dialogs 弹窗、app 主窗口与 main）
 tests/               pytest 自动化用例（配置、传送解析、看门狗判定、sanitize、日志轮转、缩放状态）；pytest.ini 为其配置
+requirements-dev.txt 开发/测试/打包依赖（pytest / pyflakes / PyInstaller，非运行依赖；运行期仍仅标准库）
 狒狒猫分身.spec       PyInstaller 打包配置（已纳入版本管理；upx=False 降低杀软误报）
 狒狒猫分身.exe        打包后的可执行程序（由 PyInstaller 生成；可独立分发，已内置图标）
 icon-final/          图标资源目录：ff14_keysync.ico 为打包与运行时使用的图标（第三版：酒红底+金爪/米白分身爪，
@@ -43,7 +44,7 @@ LICENSE              开源协议（MIT）
 维护说明.txt          本文件（维护入口：原理、构建、验收、FAQ；版本历史与 UI 规范已分别独立）
 docs/版本历史.md      完整版本档案（v1.0.0 → v2.7.0，最新在上；发布新版本时在顶部追加）
 docs/UI设计规范.md    界面设计系统唯一事实来源：token、共用组件、版面/状态/文案规则与自查清单
-AGENTS.md             AI 协作规则索引：Wiki 查询、UI 规范入口、纯 UI 边界、文档分工
+AGENTS.md             AI 维护导航：按任务查表、兼容层/配置/UI 硬约束、验证命令、文档与 Wiki 入口
 keysync.log          运行时自动生成的日志（程序同目录，追加写入；超过 1.5MB 时下次启动归档为 keysync.log.1）
 keysync_diag.log     主程序鼠标异常看门狗写入的诊断快照日志（程序同目录，同样按 1.5MB 轮转）
 鼠标卡死检测.log      独立检测程序写入的检测日志（程序同目录）
@@ -222,7 +223,7 @@ build/ dist/        仅为打包中间产物，可删除（玩家发布目录可
   3) 如界面规范有变化，同步更新 docs/UI设计规范.md；
   4) 重新打包 exe，并在 README.md / 维护说明.txt 的基本信息处更新当前版本。
 当前定为 v2.7.0：工程化重构——源码拆分为 keysync/ 包（common/config/inject/memory/engine/ui），
-新增 tests/ pytest 用例（41 项），配置改为临时文件 + os.replace 原子写入并提示失败，新增 1.5MB 日志轮转，
+新增 tests/ pytest 用例（52 项），配置保存改为临时文件 + os.replace 原子写入并提示失败、读取改为容错并逐项告警，新增 1.5MB 日志轮转，
 README 首屏增加使用风险提示，spec 纳入版本管理并关闭 UPX（签名因无证书未做）；业务功能与配置字段不变。
 
 版本历史
@@ -371,9 +372,11 @@ README 首屏增加使用风险提示，spec 纳入版本管理并关闭 UPX（�
      VirtualFreeEx + CloseHandle。
    - 注意：必须先手动把两边镜头朝向对齐一次（程序不做初始朝向识别）。
 
-3. 界面、设计系统、开场动画与日志（v2.6.1 设计系统统一后的现状；详细规范见 docs/UI设计规范.md）
+3. 界面、设计系统、开场动画与日志（v2.6.1 设计系统统一、v2.7.0 模块化后的现状；详细规范见 docs/UI设计规范.md）
    - 程序信息：源码顶部 APP_NAME / APP_VERSION / APP_AUTHORS / APP_LICENSE（v2.7.0 起位于 keysync/common.py）；窗口标题动态显示“狒狒猫分身 <APP_VERSION>”（当前 v2.7.0）。
-   - 共用主题与组件集中在源码“界面主题、通用组件与使用说明”区：UI_* 颜色/字体/间距 token；Card、Pill + set_pill、
+   - 共用主题、组件与使用指南随 v2.7.0 拆包分处 keysync/ui/：theme.py（UI_* 颜色/字体/间距 token）、widgets.py（组件与指南文案）、
+     dialogs.py（键位/传送弹窗与各自 helper）、app.py（主窗口 App、_build_ui 与 main()）；路径/日志/缩放辅助在 common.py。其中：
+     UI_* 颜色/字体/间距 token；Card、Pill + set_pill、
      Toggle、ScrollFrame(autohide_vbar)、make_flat_button（set_button_kind / set_button_enabled）、make_keycap、
      make_info_block、make_form_row、style_tab_button、bind_accordion_header、make_dialog_header / make_dialog_footer、
      setup_ttk_styles（Shared.* ttk 样式并保留 Main.* / Teleport.* 兼容）、populate_guide_text、make_focusable、
@@ -506,13 +509,17 @@ README 首屏增加使用风险提示，spec 纳入版本管理并关闭 UPX（�
    - 说明实测范围与证据（截图或实例化尺寸）、哪些未实测；确认业务逻辑/读取/热键/配置字段/保存行为未改；
      运行与日志取证的临时文件不提交，git diff 只含目标代码与文档；文档同步 docs/版本历史.md 与 docs/UI设计规范.md（如涉及）。
 7. v2.7.0 工程化改动验收
-   - 自动化测试：python -m pytest 全部通过（tests/ 共 41 项：配置默认值/sanitize/旧配置迁移、住宅与 Telepo 传送解析、
-     看门狗光标判定、按键归一化、日志轮转、原子保存成功/失败回退、缩放状态）。
+   - 自动化测试：python -m pytest 全部通过（tests/ 共 52 项：配置默认值/sanitize/旧配置迁移、配置容错读取与告警、
+     住宅与 Telepo 传送解析、看门狗光标判定、按键归一化、日志轮转、原子保存成功/失败回退、缩放状态；
+     test_compat.py 锁定 ffxiv_keysync.py 对 鼠标卡死检测.py 的 24 个属性与关键公开 helper 的再导出）；
+     python -m pyflakes keysync tests 无告警；兼容层导入回归鼠标卡死检测.py 所需的 24 个属性。
    - 模块拆分：keysync/ 下 common/config/inject/memory/engine/ui 可独立 import；ffxiv_keysync.py 兼容导入
      user32/kernel32/psapi/analyze_cursor_samples 等（鼠标卡死检测.py 依赖属性无缺失）；源码 python ffxiv_keysync.py
      可启动主界面并识别 FF14 窗口；源码运行时 app_dir()/resource_dir() 指向项目根目录。
    - 配置写入安全：正常保存后 keysync_config.json 合法且无 .tmp 残留；模拟 os.replace 失败时旧配置不变、
      临时文件被清理，主界面日志出现一次“配置保存失败…”提示（重复失败不刷屏）。
+   - 配置读取容错：文件不存在静默用默认值；JSON 损坏/顶层非对象时返回默认值并在界面日志提示，原文件不改动；
+     单个字段格式错误只回退该字段并告警，后续字段照常读取；start 与 follow 快捷键冲突恢复 F10 并告警。
    - 日志轮转：keysync.log / keysync_diag.log 超过 1.5MB 时下次启动归档为 .1（覆盖旧归档，只保留一份）。
    - 打包：狒狒猫分身.spec 使用 upx=False；重新打包的 exe 可启动、标题为 v2.7.0、识别到游戏窗口。
    - 发布文案：README 首屏包含“使用风险提示”；GitHub exe 代码签名未做（无证书，如实标注未完成）。
@@ -573,9 +580,9 @@ README 首屏增加使用风险提示，spec 纳入版本管理并关闭 UPX（�
 
 九、UI 设计与样式规范（Design System）
 ------------------------------------------------------------
-已独立成文：docs/UI设计规范.md（适用版本 v2.6.1，2026-12-27 自本节正文迁出）。
+已独立成文：docs/UI设计规范.md（适用版本 v2.7.0，2026-12-27 自本节正文迁出）。
 本规范是界面 token、共用组件、版面高度、状态与文案规则的唯一事实来源；改任何界面前先读该文件。
-源码主题区与原 AGENTS.md 中提到的《九、UI 设计与样式规范》均指向 docs/UI设计规范.md；本章仅保留指针。
+keysync/ui/theme.py 与原 AGENTS.md 中提到的《九、UI 设计与样式规范》均指向 docs/UI设计规范.md；本章仅保留指针。
 
 十、文档维护约定
 ------------------------------------------------------------

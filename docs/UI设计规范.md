@@ -1,8 +1,8 @@
 # UI 设计与样式规范（Design System）
 
-> 适用版本：狒狒猫分身 **v2.6.1**（2026-12-27 设计系统统一后）。2026-12-27 自 `维护说明.txt` 第九节正文独立成文；与 `ffxiv_keysync.py` 当前落地实现一致。
+> 适用版本：狒狒猫分身 **v2.7.0**（v2.6.1 设计系统统一；v2.7.0 源码拆分为 `keysync/` 包）。2026-12-27 自 `维护说明.txt` 第九节正文独立成文；与当前 `keysync/ui/` 落地实现一致。
 
-> **改任何界面前先读本文件。** 新界面必须复用这里的 token 与共用组件；缺组件先补到源码「界面主题/通用组件」区并回归其他界面，不得在单个界面另写一套颜色、按钮或输入框风格。
+> **改任何界面前先读本文件。** 新界面必须复用这里的 token 与共用组件；缺组件先补到 `keysync/ui/widgets.py`（token 在 `keysync/ui/theme.py`）并回归其他界面，不得在单个界面另写一套颜色、按钮或输入框风格。
 
 ## 9.1 设计原则
 - 浅色简洁：页面底 UI_BG #eef2f7 + 圆角白卡 UI_CARD #ffffff（圆角 14，无重阴影），边框 UI_BORDER #dfe6ee；
@@ -16,7 +16,7 @@
   不做大规模 Canvas 自绘或改原生行为。原生无法实现的圆角/自定义箭头采用视觉等效的浅底+描边+留白，并在
   9.8 列出限制。
 
-## 9.2 实际 token 与对比度（源码 UI 区常量）
+## 9.2 实际 token 与对比度（`keysync/ui/theme.py`）
 - 基础色：UI_BG #eef2f7；UI_CARD #ffffff；UI_BORDER #dfe6ee；UI_BORDER_STRONG #cbd5e1；
   UI_SURFACE_ALT #f8fafc；UI_SURFACE_HOVER #eef2f7；UI_SURFACE_PRESSED #e2e8f0；UI_INPUT_BG #ffffff。
 - 文字色：UI_TEXT #14213d；UI_MUTED #64748b（仅白底/极浅白底可读小字）；
@@ -54,7 +54,7 @@
   hover 浅底、热区高度约 28~32px）；禁用按钮用 UI_DISABLED_BG/UI_DISABLED_FG + cursor="arrow" + state="disabled"，
   字符仍 ≥4.5:1，不走 hover 高亮。
 
-## 9.4 共用组件与源码位置（ffxiv_keysync.py 主题/组件区及 App/Dialogs 内 helper）
+## 9.4 共用组件与源码位置（`keysync/ui/` 包）
 - 按钮：make_flat_button（kinds: primary / secondary / ghost / link / quiet / recording）、
   set_button_kind（临时切换展示风格，如录制中）、set_button_enabled（统一禁用/恢复外观与 cursor，不改 command）、
   make_focusable（Tab 焦点圈、Enter/空格触发）、set_activation_guard（录制等场景临时拦截普通按钮键盘激活）。
@@ -78,6 +78,7 @@
 - 文本与辅助：bind_wraplength（动态换行）、populate_guide_text（使用说明弹窗与内嵌指南统一正文与标题加粗）、
   Card（圆角白卡）、Toggle（默认柔和蓝 UI_TOGGLE_ON、Tab 焦点环、Enter/Space）、ScrollFrame。
 - 新界面必须复用上述 token/组件；缺组件先加共用区并回归其他弹窗/主窗口，不得在单个界面新建私有颜色/按钮风格。
+- 源码位置（v2.7.0 拆分后）：token 在 `keysync/ui/theme.py`；共用组件、指南文案与 `copy_follow_macro` 在 `keysync/ui/widgets.py`；键位设置与自动传送设置弹窗在 `keysync/ui/dialogs.py`；主窗口 App 与 `main()` 在 `keysync/ui/app.py`；路径、日志与缩放辅助在 `keysync/common.py`。新增组件放 `widgets.py` 并从 `theme.py` 取色，不要放回 `ffxiv_keysync.py`（它只是入口与兼容层）。
 
 ## 9.5 版面与高度规则
 - 主窗口：顶部状态栏 + 主操作区固定在 _fixed_top，仅引导条/窗口选择/同步选项/日志/指南滚动；
@@ -124,6 +125,7 @@
 - 工具提示仅在 Teleport ⇄ 互换按钮保留（可键盘聚焦、失焦/离开/点击/Esc 关闭、不阻挡操作），仅作补充，
   关键说明均在界面常显；其余说明直接显示或收入高级/指南。
 - 实际未新增图片或第三方 UI 库，未改业务逻辑/配置字段/回调/快捷键语义。
+- 9.5 的尺寸/截图证据来自 v2.6.1 设计系统统一轮次；v2.7.0 拆包后的候选版未重新做全量界面截图回归（系统 DPI 125%/150% 与多显示器切换也仍未实测），验证时须按 9.5/9.9 复测并如实标注。
 - 自动化/环境限制：可实际运行并截图主窗口、键位设置四页签、自动传送成功态、使用说明弹窗，验证 80/90/100% 界面缩放
   与模拟 1366×768/1920×1080 工作区；系统 DPI 125%/150% 与真机多显示器切换未实测，须在目标环境复核。
 
@@ -134,11 +136,11 @@
 默认无无意义空白；6) 窄窗口/界面缩放 80%/90%/100%、目标工作区、系统 DPI 100%/125%/150%（无法自动测如实标注）
 无截断/重叠/横向滚动条；7) 键盘 Tab 顺序合理、焦点可见、Enter/Space 可操作、录制期间不触发普通按钮；
 8) 禁用/可用/选中/录制/加载/成功/失败/空状态走查；9) 关键信息不靠 hover-only tooltip；10) 纯 UI 改动不改业务逻辑/
-配置字段/读取/保存/回调；11) 改完同步维护说明与必要测试，无法实测项如实写入交付说明。
+配置字段/读取/保存/回调；11) 改完同步维护说明、`docs/版本历史.md`（如发版）与 `tests/`（纯逻辑可测时），无法实测项如实写入交付说明。
 
 ## 相关文档
 
 - [维护说明.txt](../维护说明.txt) — 维护入口与文档约定
-- [版本历史](版本历史.md) — v1.0.0 → v2.6.1 逐版本记录
+- [版本历史](版本历史.md) — v1.0.0 → v2.7.0 逐版本记录
 - [AGENTS.md](../AGENTS.md) — AI 协作规则（UI 规则索引）
 - [README](../README.md) — 用户向说明

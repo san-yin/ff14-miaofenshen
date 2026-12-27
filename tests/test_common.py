@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """keysync.common 纯逻辑测试：光标异常判定、按键归一化/校验、日志轮转、界面缩放状态。"""
 import os
-import time
 
 import pytest
 

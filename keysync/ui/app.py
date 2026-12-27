@@ -4,7 +4,7 @@
 
 import ctypes
 import faulthandler
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import messagebox, ttk
 import os
 import queue
 import re
@@ -12,7 +12,7 @@ import time
 import tkinter as tk
 
 from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_MACRO_TIP_NEXT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_G, app_dir, detect_dpi, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, user32, vk_display_name
-from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, format_ground_slot_brief, load_config, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profiles, sanitize_teleport_unlocked, sanitize_ui_scale, sanitize_whitelist, save_config
+from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profiles, sanitize_teleport_unlocked, sanitize_ui_scale, sanitize_whitelist, save_config
 from ..engine import SyncEngine
 from ..memory import AUTO_START_DELAY_MS
 from .dialogs import KeySettingsDialog, TeleportSettingsDialog
@@ -34,7 +34,7 @@ class App:
                 self.root.iconbitmap(default=icon_path)
         except Exception:
             pass
-        cfg = load_config()
+        cfg, self._cfg_load_issues = load_config_with_issues()
         # DPI 感知已由 main() 在创建 Tk 前开启；这里按实际 DPI 设置 tk scaling 与像素缩放
         self._dpi = detect_dpi(self.root)
         set_scale_state(dpi_scale=self._dpi / 96.0,
@@ -179,6 +179,9 @@ class App:
         self._bind_vars()
         self._refresh_pill()
         self._update_toggle_ui()
+        for issue in self._cfg_load_issues:
+            self._append_log("配置读取提示：" + issue)
+        self._cfg_load_issues = []
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<MouseWheel>", self._on_root_mousewheel)
         self.root.bind("<Control-MouseWheel>", self._on_ctrl_mousewheel)

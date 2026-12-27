@@ -1,0 +1,5 @@
+# 开发 / 测试 / 打包依赖（运行猫分身本身不需要安装；运行期只用 Python 标准库）
+# 已在 Windows x64 + Python 3.11.9 上验证的版本（v2.7.0 候选）
+pytest==9.2.0
+pyflakes==4.1.0
+pyinstaller==6.22.3
