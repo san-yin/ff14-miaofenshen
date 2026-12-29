@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """keysync.config 配置逻辑测试：默认值、sanitize、原子保存与失败回退、旧配置迁移。"""
+import io
 import json
+import os
 
 from keysync import config
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 # -------------------- 默认值与 sanitize --------------------
@@ -145,6 +149,72 @@ def test_load_config_legacy_teleport_migration(monkeypatch, tmp_path):
     assert prof["unlocked"] == [8, 52]  # 去重、过滤非法、按目录顺序排列
     assert prof["housing"] == [{
         "label": "白银乡 个人房屋", "map_id": 364, "type": "personal", "ward": "白银乡"}]
+
+
+def test_load_config_legacy_migration_works_with_existing_profiles(monkeypatch, tmp_path):
+    """F13：迁移收敛到 load 层后，按“绑定名是否已有 profile”判定，而不是“profiles 是否整体为空”。"""
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text(json.dumps({
+        "teleport_alt_name": "小号甲",
+        "teleport_profiles": {"别的角色": {"unlocked": [8], "housing": []}},
+        "teleport_unlocked": [52],
+    }, ensure_ascii=False), encoding="utf-8")
+    cfg = config.load_config()
+    assert cfg["teleport_profiles"]["别的角色"]["unlocked"] == [8]
+    assert cfg["teleport_profiles"]["小号甲"]["unlocked"] == [52]
+
+
+def test_load_config_legacy_migration_keeps_existing_profile(monkeypatch, tmp_path):
+    """同名 profile 已存在时保留现条目，不被旧全局字段覆盖。"""
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text(json.dumps({
+        "teleport_alt_name": "小号甲",
+        "teleport_profiles": {"小号甲": {"unlocked": [8], "housing": []}},
+        "teleport_unlocked": [52],
+    }, ensure_ascii=False), encoding="utf-8")
+    cfg = config.load_config()
+    assert cfg["teleport_profiles"]["小号甲"]["unlocked"] == [8]
+
+
+def test_load_config_legacy_migration_needs_bound_name_and_data(monkeypatch, tmp_path):
+    """没有绑定角色名、或旧数据为空时都不迁移。"""
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text(json.dumps({
+        "teleport_unlocked": [52],
+    }, ensure_ascii=False), encoding="utf-8")
+    assert config.load_config()["teleport_profiles"] == {}
+
+    (tmp_path / "keysync_config.json").write_text(json.dumps({
+        "teleport_alt_name": "小号甲",
+    }, ensure_ascii=False), encoding="utf-8")
+    assert config.load_config()["teleport_profiles"] == {}
+
+
+def test_load_config_legacy_migration_sanitizes_name_and_falls_back_to_main(monkeypatch, tmp_path):
+    """绑定名按统一清洗规则处理；小号名为空时退回到主号名。"""
+    _patch_dir(monkeypatch, tmp_path)
+    (tmp_path / "keysync_config.json").write_text(json.dumps({
+        "teleport_main_name": "  主号乙 ",
+        "teleport_unlocked": [52],
+    }, ensure_ascii=False), encoding="utf-8")
+    cfg = config.load_config()
+    assert list(cfg["teleport_profiles"]) == ["主号乙"]
+
+
+def test_app_layer_has_no_second_migration():
+    """F13 静态守卫：界面层不再自带迁移，只消费 load 层结果。"""
+    app_py = os.path.join(_ROOT, "keysync", "ui", "app.py")
+    src = io.open(app_py, encoding="utf-8").read()
+    assert "legacy_" not in src
+    assert "sanitize_teleport_unlocked" not in src
+
+
+def test_load_layer_migration_is_single_implementation():
+    """迁移实现只有一处：config.py 里定义并调用同一个函数。"""
+    cfg_py = os.path.join(_ROOT, "keysync", "config.py")
+    src = io.open(cfg_py, encoding="utf-8").read()
+    assert src.count("def migrate_legacy_teleport_profiles(") == 1
+    assert src.count("cfg = migrate_legacy_teleport_profiles(cfg)") == 1
 
 
 def test_load_config_park_hotkey_conflict_disabled(monkeypatch, tmp_path):

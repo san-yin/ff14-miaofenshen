@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """主窗口 App 与程序入口 main()。"""
 
+import atexit
 import ctypes
 import faulthandler
 from tkinter import messagebox, ttk
@@ -9,12 +10,13 @@ import os
 import queue
 import re
 import sys
+import threading
 import time
 import tkinter as tk
 from datetime import datetime
 
 from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_F10, VK_G, app_dir, clear_window_layered_style, detect_dpi, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, guard_iconic_repaint_flash, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, suppress_iconic_repaint_flash, user32, vk_display_name
-from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profiles, sanitize_teleport_unlocked, sanitize_ui_scale, sanitize_whitelist, save_config
+from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_ui_scale, sanitize_whitelist, save_config
 from ..engine import SyncEngine
 from ..memory import AUTO_START_DELAY_MS
 from ..api import API_VERSION, LocalApiServer, filter_events
@@ -27,8 +29,9 @@ from .widgets import Card, Pill, ScrollFrame, Toggle, bind_accordion_header, bin
 _log_fp = None
 _mutex_handle = None
 class App:
-    def __init__(self, api=False):
-        self._api_enabled = bool(api)
+    def __init__(self, api=False, api_test=False):
+        self._api_enabled = bool(api) or bool(api_test)
+        self._api_test_enabled = bool(api_test)
         self._api_server = None
         self.root = tk.Tk()
         # 创建后立即隐藏，确保构建界面与布局适配过程完全不可见
@@ -99,14 +102,8 @@ class App:
         self.auto_accept_party_default = bool(cfg.get("auto_accept_party_invite", True))
         self.auto_accept_teleport_default = bool(cfg.get("auto_accept_teleport_invite", True))
         self.auto_accept_local_only_default = bool(cfg.get("auto_accept_teleport_local_only", False))
-        self.teleport_profiles = sanitize_teleport_profiles(cfg.get("teleport_profiles", {}))
-        if not self.teleport_profiles:
-            legacy_unlocked = sanitize_teleport_unlocked(cfg.get("teleport_unlocked", []))
-            legacy_housing = sanitize_teleport_housing(cfg.get("teleport_housing", []))
-            legacy_key = self.teleport_alt_name or self.teleport_main_name
-            if legacy_key and (legacy_unlocked or legacy_housing):
-                self.teleport_profiles[legacy_key] = {
-                    "unlocked": legacy_unlocked, "housing": legacy_housing}
+        # F13：旧版传送配置迁移只在 load_config_with_issues() 里做一次，这里只消费规范化结果
+        self.teleport_profiles = cfg.get("teleport_profiles", {})
         self.auto_resume_default = bool(cfg.get("auto_resume", True))
         self.calib_enabled_default = bool(cfg.get("calib_enabled", True))
         self.calib_strategy_default = normalize_calib_strategy(cfg.get("calib_strategy", "hybrid"))
@@ -144,10 +141,13 @@ class App:
         self.checked = {}
         self._last_hwnds = None
         self._hook_failed = False
+        self._mouse_hook_failed = False
+        self._unknown_ev_at = {}
         self._pill_warn_until = 0.0
         self._pill_sig = None
         self._log_records = []
         self._log_seq = 0
+        self._log_lock = threading.Lock()  # Tk 线程写、HTTP 线程读，统一走 _log_snapshot()
         self._last_log_norm = None
         self._last_log_ts = 0.0
         self._log_collapsed = True
@@ -1240,10 +1240,23 @@ class App:
         b.bind("<Enter>", on_enter)
         b.bind("<Leave>", on_leave)
 
+    def _hook_health(self):
+        """键鼠钩子健康：UI 状态灯与 --api 共用的单一事实源。"""
+        eng = getattr(self, "engine", None)
+        kb_ok = not bool(getattr(self, "_hook_failed", False))
+        mouse_ok = not bool(getattr(self, "_mouse_hook_failed", False))
+        return {
+            "ok": kb_ok and mouse_ok,
+            "keyboard": kb_ok,
+            "mouse": mouse_ok,
+            "keyboard_handle": bool(getattr(eng, "_hhook", None)),
+            "mouse_handle": bool(getattr(eng, "_mouse_hhook", None)),
+        }
+
     def _refresh_pill(self):
         warn = time.monotonic() < self._pill_warn_until
-        sig = (is_admin(), self._hook_failed, warn, self.engine.enabled, self.engine.follow_mode,
-               bool(self.engine.parked))
+        sig = (is_admin(), self._hook_failed, self._mouse_hook_failed, warn, self.engine.enabled,
+               self.engine.follow_mode, bool(self.engine.parked))
         if sig == self._pill_sig:
             return
         self._pill_sig = sig
@@ -1251,7 +1264,7 @@ class App:
             set_pill(self.admin_pill, "quiet_success", "🛡 已获取")
         else:
             set_pill(self.admin_pill, "quiet_warn", "⚠ 未获取")
-        if self._hook_failed:
+        if not self._hook_health()["ok"]:
             set_pill(self.status_pill, "danger", "异常")
         elif warn:
             set_pill(self.status_pill, "warning", "异常")
@@ -1355,33 +1368,73 @@ class App:
         level = self._classify_log(text)
         now = time.time()
         norm = re.sub(r"\d+", "#", text)
-        merged = False
-        if level != "info" and self._last_log_norm == norm and now - self._last_log_ts <= 4.0 and self._log_records:
-            rec = self._log_records[-1]
-            rec["count"] += 1
-            rec["t"] = stamp
-            rec["ts"] = now
-            merged = True
-        if not merged:
-            if ("已自动解除" in text or "已解除" in text or "已恢复" in text) and self._log_records:
-                for rec in reversed(self._log_records[-5:]):
-                    if rec["level"] == "warn" and not rec.get("resolved") and now - rec.get("ts", now) <= 5.0:
-                        rec["resolved"] = True
-                        break
-            self._log_seq += 1
-            self._log_records.append({
-                "t": stamp, "ts": now, "text": text, "level": level,
-                "count": 1, "resolved": False, "seq": self._log_seq,
-            })
-            if len(self._log_records) > 300:
-                self._log_records.pop(0)
-            self._last_log_norm = norm if level != "info" else None
-        self._last_log_ts = now
+        with self._log_lock:
+            merged = False
+            if level != "info" and self._last_log_norm == norm and now - self._last_log_ts <= 4.0 and self._log_records:
+                rec = self._log_records[-1]
+                rec["count"] += 1
+                rec["t"] = stamp
+                rec["ts"] = now
+                merged = True
+            if not merged:
+                if ("已自动解除" in text or "已解除" in text or "已恢复" in text) and self._log_records:
+                    for rec in reversed(self._log_records[-5:]):
+                        if rec["level"] == "warn" and not rec.get("resolved") and now - rec.get("ts", now) <= 5.0:
+                            rec["resolved"] = True
+                            break
+                self._log_seq += 1
+                self._log_records.append({
+                    "t": stamp, "ts": now, "text": text, "level": level,
+                    "count": 1, "resolved": False, "seq": self._log_seq,
+                })
+                if len(self._log_records) > 300:
+                    self._log_records.pop(0)
+                self._last_log_norm = norm if level != "info" else None
+            self._last_log_ts = now
         self._render_logs()
 
+    @staticmethod
+    def _safe_mouse_diag(eng):
+        """鼠标诊断快照；引擎异常时不影响 /api/status 可用性。"""
+        fn = getattr(eng, "mouse_diag", None)
+        if not callable(fn):
+            return {}
+        try:
+            return dict(fn())
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _safe_hook_timing(eng):
+        """键盘 LL 回调耗时快照；引擎异常时不影响 /api/status 可用性。"""
+        fn = getattr(eng, "hook_timing", None)
+        if not callable(fn):
+            return {}
+        try:
+            return dict(fn())
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _safe_native_mouse(eng):
+        """DirectInput vtable 发现状态（F21）；引擎异常时不影响 /api/status 可用性。"""
+        fn = getattr(eng, "native_mouse_diag", None)
+        if not callable(fn):
+            return {}
+        try:
+            return dict(fn())
+        except Exception:
+            return {}
+
+    def _log_snapshot(self):
+        """同锁取 (seq, records 拷贝)：HTTP 线程读日志的唯一入口，避免迭代中被改写。"""
+        with self._log_lock:
+            return int(self._log_seq), [dict(r) for r in self._log_records]
+
     def _clear_logs(self):
-        self._log_records = []
-        self._last_log_norm = None
+        with self._log_lock:
+            self._log_records = []
+            self._last_log_norm = None
         self._render_logs()
 
     def _copy_logs(self):
@@ -1753,7 +1806,7 @@ class App:
             bool(self.teleport_auto_var.get()), self.teleport_mods, self.teleport_vk,
             self.teleport_profiles, self.teleport_main_name, self.teleport_alt_name,
             self.teleport_bidirectional)
-        self._save_config()
+        ok, err = self._save_config()
         self._refresh_shortcut_texts()
         wl_desc = "、".join(format_wl_entry(m, v) for m, v in self.follow_whitelist if v) or "无"
         move_desc = "/".join(vk_display_name(v, 0, False) for v in self.move_keys if v) or "无"
@@ -1771,6 +1824,7 @@ class App:
         if gm_count:
             self._append_log("场地技能宏已更新：%s" % "；".join(
                 format_ground_slot_brief(i, s) for i, s in enumerate(self.ground_macros) if s.get("vk")))
+        return ok, err
 
     # ---------- 引擎启动与事件轮询 ----------
     def _start_engine(self):
@@ -1834,24 +1888,70 @@ class App:
         self.engine.set_enabled(True)
         self._update_toggle_ui()
 
-    # ---------- 只读 AI 维护接口（--api） ----------
+    # ---------- AI 维护接口（--api / --api-test） ----------
     def _start_api_if_needed(self):
-        """按 --api 启动只读本机接口；失败只写日志，不影响主程序功能。"""
+        """按 --api 启动本机接口；失败只写日志，不影响主程序功能。"""
         if not getattr(self, "_api_enabled", False) or getattr(self, "_api_server", None) is not None:
             return
         try:
             info_path = os.path.join(app_dir(), "keysync_api.json")
+            test_actions = None
+            if getattr(self, "_api_test_enabled", False):
+                test_actions = {"sync": self._api_test_sync, "side": self._api_test_side}
             server = LocalApiServer(
                 self._api_status, self._api_events, info_path,
                 app_name=APP_NAME, app_version=APP_VERSION,
-                teleport_provider=self._api_teleport)
+                teleport_provider=self._api_teleport,
+                test_actions=test_actions)
             server.start()
             self._api_server = server
-            self._append_log("AI 维护接口已开启（只读、仅本机）：%s/ （端口与令牌见 %s）" % (
-                server.base_url, info_path))
+            if test_actions:
+                self._append_log("AI 维护接口已开启（含测试控制，仅本机）：%s/ （端口与令牌见 %s；"
+                                 "控制调用会写入 %s）" % (
+                                     server.base_url, info_path, server.audit_path))
+            else:
+                self._append_log("AI 维护接口已开启（只读、仅本机）：%s/ （端口与令牌见 %s）" % (
+                    server.base_url, info_path))
         except Exception as e:
             self._api_server = None
             self._append_log("AI 维护接口启动失败：%s: %s" % (type(e).__name__, e))
+
+    # ---------- 测试用控制动作（--api-test）：统一交给 Tk 线程执行 ----------
+    def _api_test_sync(self, enabled):
+        return self._api_test_apply("sync", enabled)
+
+    def _api_test_side(self, enabled):
+        return self._api_test_apply("side", enabled)
+
+    def _api_test_apply(self, action, enabled):
+        """HTTP 线程只投递事件，由 Tk 线程执行并回填结果（最多等 3 秒）。"""
+        done = threading.Event()
+        box = {}
+        self.events.put(("api_test", action, bool(enabled), done, box))
+        if not done.wait(3.0):
+            raise RuntimeError("界面线程未在 3 秒内响应")
+        if box.get("error"):
+            raise RuntimeError(box["error"])
+        return box.get("state") or {}
+
+    def _run_api_test(self, action, enabled, done, box):
+        """在 Tk 线程内执行测试控制动作，等价于人工点按对应开关。"""
+        try:
+            if action == "sync":
+                self._auto_started = True
+                self._cancel_auto_start()
+                self.engine.set_enabled(bool(enabled))
+                self._update_toggle_ui()
+                box["state"] = {"sync_enabled": bool(self.engine.enabled)}
+            elif action == "side":
+                self.side_var.set(bool(enabled))  # trace 回调内调用 engine.set_side_sync
+                box["state"] = {"side_sync": bool(self.engine.sync_side)}
+            else:
+                box["error"] = "unknown action: %s" % action
+        except Exception as e:
+            box["error"] = "%s: %s" % (type(e).__name__, e)
+        finally:
+            done.set()
 
     def _stop_api_if_needed(self):
         server = getattr(self, "_api_server", None)
@@ -1883,7 +1983,13 @@ class App:
             hold_targets = [int(h) for h in list(getattr(eng, "_teleport_hold", ()) or ())]
             injected_clients = []
             try:
-                for c in list(getattr(eng, "_clients", {}).values()):
+                clients_lock = getattr(eng, "_clients_lock", None)
+                if clients_lock is not None:
+                    with clients_lock:
+                        clients = list(getattr(eng, "_clients", {}).values())
+                else:
+                    clients = list(getattr(eng, "_clients", {}).values())
+                for c in clients:
                     injected_clients.append({
                         "hwnd": int(getattr(c, "hwnd", 0) or 0),
                         "pid": int(getattr(c, "pid", 0) or 0),
@@ -1899,12 +2005,17 @@ class App:
                 raw_alive = bool(raw_th is not None and raw_th.is_alive())
             except Exception:
                 raw_alive = False
+            health = self._hook_health()
             input_state = {
                 "teleport_hold": hold_targets,
                 "injected_clients": injected_clients,
                 "raw_listener_alive": raw_alive,
-                "keyboard_hook": bool(getattr(eng, "_hhook", None)),
-                "mouse_hook": bool(getattr(eng, "_mouse_mhook", None)),
+                "post_fail_count": int(getattr(eng, "_post_fail_count", 0) or 0),
+                "mouse_diag": self._safe_mouse_diag(eng),
+                "hook_timing": self._safe_hook_timing(eng),
+                "native_mouse": self._safe_native_mouse(eng),
+                "keyboard_hook": health["keyboard_handle"],
+                "mouse_hook": health["mouse_handle"],
                 "watchdog": dict(getattr(eng, "watchdog_stats", {}) or {}),
             }
         all_windows = []
@@ -1924,7 +2035,7 @@ class App:
             item = dict(info)
             item["foreground"] = (h == fg)
             selected.append(item)
-        records = list(self._log_records)
+        log_seq, records = self._log_snapshot()
         last_record = records[-1] if records else {}
         return {
             "ok": True,
@@ -1937,7 +2048,7 @@ class App:
                 "enabled": enabled, "side_sync": sync_side, "mouse_sync": sync_mouse,
                 "follow_mode": follow_mode, "park_active": parked_count > 0, "parked_count": parked_count,
             },
-            "hooks": {"ok": not bool(getattr(self, "_hook_failed", False))},
+            "hooks": dict((k, health[k]) for k in ("ok", "keyboard", "mouse")),
             "targets": {"selected": selected, "windows": all_windows, "foreground_hwnd": fg},
             "calibration": {
                 "enabled": calib_enabled, "strategy": calib_strategy, "deviation": calib_deviation,
@@ -1946,14 +2057,15 @@ class App:
             "auto_teleport": {"enabled": tp_enabled, "status": tp_status},
             "input": input_state,
             "events": {
-                "last_seq": int(self._log_seq), "retained": len(records),
+                "last_seq": int(log_seq), "retained": len(records),
                 "oldest_seq": records[0].get("seq") if records else None,
                 "last_text": last_record.get("text", ""),
             },
         }
 
     def _api_events(self, since, limit):
-        result = filter_events(list(self._log_records), self._log_seq, since, limit)
+        log_seq, records = self._log_snapshot()
+        result = filter_events(records, log_seq, since, limit)
         result["pid"] = os.getpid()
         return result
 
@@ -1973,6 +2085,16 @@ class App:
         }
         result.update(body)
         return result
+
+    def _route_hotkey_event(self, ev):
+        """把录制事件派发给当前活动的键位面板：内嵌（设置窗口）优先，其次独立弹窗。"""
+        dlg = getattr(self, "settings_key_dialog", None) or getattr(self, "key_dialog", None)
+        if dlg is None:
+            return
+        try:
+            dlg.handle_capture(ev)
+        except Exception as e:
+            self._append_log("键位录制处理异常：%s" % e)
 
     def _poll_events(self):
         try:
@@ -2001,13 +2123,10 @@ class App:
                     self._auto_started = True
                     self._cancel_auto_start()
                     self._update_toggle_ui()
-                elif kind in ("hotkey_captured", "hotkey_cancel", "hotkey_conflict"):
-                    dlg = self.key_dialog
-                    if dlg is not None:
-                        try:
-                            dlg.handle_capture(ev)
-                        except Exception as e:
-                            self._append_log("键位录制处理异常：%s" % e)
+                elif kind in ("hotkey_captured", "hotkey_cancel"):
+                    self._route_hotkey_event(ev)
+                elif kind == "api_test":
+                    self._run_api_test(ev[1], ev[2], ev[3], ev[4])
                 elif kind == "log":
                     text = ev[1]
                     if text.startswith("异常检测"):
@@ -2024,6 +2143,15 @@ class App:
                 elif kind == "hook_failed":
                     self._hook_failed = True
                     self._refresh_pill()
+                elif kind == "mouse_hook_failed":
+                    self._mouse_hook_failed = True
+                    self._append_log("鼠标侧键钩子安装失败：侧键/滚轮同步不可用（键盘钩子不受影响）")
+                    self._refresh_pill()
+                else:
+                    now = time.monotonic()
+                    if now - self._unknown_ev_at.get(kind, 0.0) >= 60.0:
+                        self._unknown_ev_at[kind] = now
+                        self._append_log("收到未处理的事件类型：%s（已忽略；同类 60 秒内只记一次）" % kind)
         except queue.Empty:
             pass
         try:
@@ -2094,7 +2222,7 @@ class App:
                     pass
         else:
             self._last_save_error = None
-        return ok
+        return ok, err
 
     # ---------- 窗口识别 ----------
     def _refresh_windows(self):
@@ -2214,8 +2342,9 @@ class App:
     def _on_close(self):
         self._stop_api_if_needed()
         try:
-            if self.key_dialog is not None:
-                self.key_dialog._on_cancel()
+            # F14：退出走统一关闭入口，结束内嵌键位面板的录制态并销毁设置窗口。
+            # （原实现只 cancel 恒为 None 的 key_dialog，_open_key_settings 已无调用方。）
+            self._close_settings()
         except Exception:
             pass
         try:
@@ -2228,10 +2357,70 @@ class App:
         except Exception:
             pass
         release_cursor_clip()
+        _close_log_file()
         try:
             self.root.destroy()
         except Exception:
             pass
+
+
+def _close_log_file():
+    """F18：退出时先停 faulthandler，再 flush / close 日志句柄；重复调用幂等。"""
+    global _log_fp
+    fp, _log_fp = _log_fp, None
+    if fp is None:
+        return
+    try:
+        faulthandler.disable()
+    except Exception:
+        pass
+    try:
+        fp.flush()
+    except Exception:
+        pass
+    try:
+        fp.close()
+    except Exception:
+        pass
+
+
+def _close_mutex_handle():
+    """F17：单实例 mutex 句柄统一归还（首次启动与重复启动分支共用）；句柄先置空保证幂等。"""
+    global _mutex_handle
+    handle, _mutex_handle = _mutex_handle, None
+    if not handle:
+        return
+    try:
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _install_exit_guards(app):
+    """异常退出兜底（F24）：崩溃或被解释器异常带走时也尽量归还目标进程的注入补丁。
+    强杀（任务管理器 / Stop-Process）无法拦截，只能靠注入前的残留自检兜底。"""
+    def _restore():
+        try:
+            app.engine.stop()
+        except Exception:
+            pass
+
+    atexit.register(_close_log_file)  # 后注册先执行：先归还注入（会写日志），再 flush / close
+    atexit.register(_restore)
+    prev_hook = sys.excepthook
+
+    def _excepthook(exc_type, exc, tb):
+        _restore()
+        prev_hook(exc_type, exc, tb)
+
+    sys.excepthook = _excepthook
+    prev_thread_hook = getattr(threading, "excepthook", None)
+    if prev_thread_hook is not None:
+        def _thread_excepthook(args):
+            _restore()
+            prev_thread_hook(args)
+
+        threading.excepthook = _thread_excepthook
 
 
 def main():
@@ -2247,6 +2436,14 @@ def main():
             root.destroy()
         except Exception:
             pass
+        finally:
+            _close_mutex_handle()  # 重复启动分支同样持有句柄，退出前归还
         return
-    app = App(api=("--api" in sys.argv[1:]))
-    app.root.mainloop()
+    try:
+        app = App(api=("--api" in sys.argv[1:]),
+                  api_test=("--api-test" in sys.argv[1:]))
+        _install_exit_guards(app)
+        app.root.mainloop()
+    finally:
+        _close_log_file()
+        _close_mutex_handle()

@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
-"""本机只读 AI 维护接口（v1）：127.0.0.1 HTTP + 随机令牌，仅提供 GET 查询。
+"""本机 AI 维护接口（v1）：127.0.0.1 HTTP + 随机令牌。
 
 - 启动方式：主程序带 ``--api`` 参数（默认关闭）。
 - 运行时信息（端口、令牌）由主程序写入 app 目录的 ``keysync_api.json``；该文件含密钥，勿提交/分享。
 - GET 端点：health / status / events / teleport；teleport 仅返回主程序已记录的遥测，不读取游戏内存或发送输入。
-- 本模块只读：没有控制/写入游戏、配置或进程的接口。后续若要加语义化控制，必须另行评审并显式开启。
+- 默认只读：没有控制/写入游戏、配置或进程的接口。
+- ``--api-test`` 额外开启测试用控制端点（POST /api/v1/test/sync、/api/v1/test/side），仅切换同步开关与
+  鼠标侧键同步开关，等价于人工点按界面开关；每次调用写一行审计日志。不含发按键、改配置、传送、关程序能力。
 """
 import hmac
 import json
@@ -19,6 +21,11 @@ from urllib.parse import parse_qs, urlparse
 API_VERSION = 1
 API_HOST = "127.0.0.1"
 API_INFO_FILENAME = "keysync_api.json"
+API_AUDIT_FILENAME = "keysync_api_audit.log"
+AUDIT_MAX_BYTES = 512 * 1024
+TEST_PATH_PREFIX = "/api/v1/test/"
+TEST_ACTIONS = ("sync", "side")
+MAX_BODY_BYTES = 4096
 DEFAULT_EVENT_LIMIT = 200
 MAX_EVENT_LIMIT = 500
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
@@ -158,8 +165,10 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         if path == "/api/v1/health":
+            test_actions = sorted(getattr(self.server, "test_actions", None) or {})
             self._send_json(200, {
-                "ok": True, "api_version": API_VERSION, "read_only": True,
+                "ok": True, "api_version": API_VERSION, "read_only": not test_actions,
+                "test_actions": test_actions,
                 "pid": os.getpid(), "time": iso_now(),
             })
             return
@@ -215,27 +224,109 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"ok": False, "error": "not found"})
 
-    def _read_only(self):
+    def _method_not_allowed(self):
         self._send_json(405, {"ok": False, "error": "method not allowed (read-only API)"})
 
-    do_POST = _read_only
-    do_PUT = _read_only
-    do_PATCH = _read_only
-    do_DELETE = _read_only
-    do_OPTIONS = _read_only
+    do_PUT = _method_not_allowed
+    do_PATCH = _method_not_allowed
+    do_DELETE = _method_not_allowed
+    do_OPTIONS = _method_not_allowed
+
+    # ---------- 测试用控制端点（仅 --api-test 开启） ----------
+    def _read_json_body(self):
+        """读取并解析 JSON 请求体，返回 (payload, error)。"""
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_len)
+        except (TypeError, ValueError):
+            return None, "invalid Content-Length"
+        if length < 0 or length > MAX_BODY_BYTES:
+            return None, "body too large"
+        if length == 0:
+            return None, "empty body (expect {\"enabled\": true|false})"
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None, "invalid json body"
+        if not isinstance(payload, dict):
+            return None, "json body must be an object"
+        return payload, None
+
+    def _audit(self, action, detail):
+        recorder = getattr(self.server, "audit", None)
+        if recorder is None:
+            return
+        try:
+            remote = str(self.client_address[0])
+        except Exception:
+            remote = "?"
+        try:
+            recorder(iso_now(), remote, action, detail)
+        except Exception:
+            pass
+
+    def do_POST(self):
+        if not self._guard():
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        if not path.startswith(TEST_PATH_PREFIX):
+            self._method_not_allowed()
+            return
+        action = path[len(TEST_PATH_PREFIX):]
+        actions = getattr(self.server, "test_actions", None) or {}
+        if not actions:
+            self._audit(action or "-", "rejected: test control disabled")
+            self._send_json(403, {"ok": False,
+                                  "error": "test control disabled (start with --api-test)"})
+            return
+        handler = actions.get(action)
+        if handler is None:
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
+        payload, err = self._read_json_body()
+        if err:
+            self._audit(action, "rejected: %s" % err)
+            self._send_json(400, {"ok": False, "error": err})
+            return
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            self._audit(action, "rejected: enabled must be boolean")
+            self._send_json(400, {"ok": False, "error": "enabled must be boolean"})
+            return
+        try:
+            result = handler(enabled) or {}
+        except Exception as e:
+            self._audit(action, "error: %s: %s" % (type(e).__name__, e))
+            self._send_json(500, {"ok": False, "error": "test action failed: %s: %s"
+                                  % (type(e).__name__, e)})
+            return
+        self._audit(action, "ok enabled=%s" % ("true" if enabled else "false"))
+        body = {"ok": True, "api_version": API_VERSION, "read_only": False,
+                "action": action, "enabled": enabled}
+        if isinstance(result, dict):
+            body.update(result)
+        self._send_json(200, body)
 
 
 class LocalApiServer:
-    """只读本机 HTTP 接口：绑定 127.0.0.1 随机端口，Bearer 令牌鉴权，GET only。"""
+    """本机 HTTP 接口：绑定 127.0.0.1 随机端口，令牌鉴权；默认只读。
+
+    ``test_actions`` 传入 ``{"sync": fn, "side": fn}`` 时才开放 POST /api/v1/test/*，
+    用于测试期替代人工点按界面开关；每次调用写一行审计日志。
+    """
 
     def __init__(self, status_provider, events_provider, info_path, app_name="", app_version="",
-                 host=API_HOST, port=0, token=None, teleport_provider=None):
+                 host=API_HOST, port=0, token=None, teleport_provider=None, test_actions=None):
         self._status_provider = status_provider
         self._events_provider = events_provider
         self._teleport_provider = teleport_provider
         self._token = token or secrets.token_urlsafe(32)
+        self._test_actions = dict(test_actions or {})
         self.host = host
         self.info_path = info_path
+        self.audit_path = os.path.join(os.path.dirname(os.path.abspath(info_path)),
+                                       API_AUDIT_FILENAME)
         self.app_name = app_name
         self.app_version = app_version
         self._httpd = _LocalHTTPServer((host, int(port)), _Handler)
@@ -243,6 +334,8 @@ class LocalApiServer:
         self._httpd.events_provider = events_provider
         self._httpd.teleport_provider = teleport_provider
         self._httpd.api_token = self._token
+        self._httpd.test_actions = self._test_actions
+        self._httpd.audit = self.audit
         self.port = int(self._httpd.server_address[1])
         self._started_at = iso_now()
         self._pid = os.getpid()
@@ -259,11 +352,25 @@ class LocalApiServer:
     def token(self):
         return self._token
 
+    @property
+    def test_enabled(self):
+        return bool(self._test_actions)
+
+    def audit(self, time_text, remote, action, detail):
+        """追加一行审计日志（制表符分隔）；写失败只忽略，不影响接口。"""
+        line = "%s\t%s\t%s\t%s\n" % (time_text, remote, action, detail)
+        try:
+            with open(self.audit_path, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
+
     def info(self):
         return {
             "api": "keysync-local",
             "api_version": API_VERSION,
-            "read_only": True,
+            "read_only": not self.test_enabled,
+            "test_actions": sorted(self._test_actions),
             "host": self.host,
             "port": self.port,
             "token": self._token,
@@ -287,9 +394,18 @@ class LocalApiServer:
                 pass
         os.replace(tmp_path, self.info_path)
 
+    def _rotate_audit_if_needed(self):
+        """启动时只做一次审计日志轮转，超限归档为 .1（覆盖旧档）。"""
+        try:
+            if os.path.isfile(self.audit_path) and os.path.getsize(self.audit_path) > AUDIT_MAX_BYTES:
+                os.replace(self.audit_path, self.audit_path + ".1")
+        except Exception:
+            pass
+
     def start(self):
         if self._started:
             return self.info()
+        self._rotate_audit_if_needed()
         self._write_info()
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, kwargs={"poll_interval": 0.2},

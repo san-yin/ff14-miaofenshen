@@ -751,6 +751,26 @@ def sanitize_teleport_profiles(values):
     return out
 
 
+def migrate_legacy_teleport_profiles(cfg):
+    """旧版配置迁移的唯一实现（F13）：把全局 teleport_unlocked / teleport_housing 归到绑定角色的 profile。
+
+    规则：旧数据非空、绑定名（小号优先，退回主号）可用、且该角色还没有 profile 时回填；
+    已有同名 profile 一律保留现条目，不覆盖、不合并。界面层只消费迁移后的 teleport_profiles。
+    """
+    profiles = cfg.get("teleport_profiles")
+    if not isinstance(profiles, dict):
+        profiles = {}
+    legacy_unlocked = cfg.get("teleport_unlocked") or []
+    legacy_housing = cfg.get("teleport_housing") or []
+    key = sanitize_character_name(
+        cfg.get("teleport_alt_name") or cfg.get("teleport_main_name") or "")
+    if key and (legacy_unlocked or legacy_housing) and key not in profiles:
+        profiles[key] = sanitize_teleport_profile({
+            "unlocked": legacy_unlocked, "housing": legacy_housing})
+    cfg["teleport_profiles"] = profiles
+    return cfg
+
+
 def build_ground_macro_text(slot):
     """生成单行施法宏文本（日志用），例如 /ac "庇护所" <t>。"""
     label = str(slot.get("label", "") or "").strip().replace('"', "")
@@ -773,6 +793,78 @@ def format_ground_slot_brief(idx, slot):
     return "槽位%d %s=%s <%s> %s" % (
         idx + 1, name, key_txt,
         normalize_ground_placeholder(slot.get("placeholder", DEFAULT_GROUND_PLACEHOLDER)), mode)
+
+
+HOTKEY_BINDING_KEYS = ("toggle", "follow", "park", "macro", "teleport_toggle", "teleport")
+
+BINDING_KEY_NAMES = {
+    "toggle": "开始/停止同步",
+    "follow": "跟随模式",
+    "park": "定点留守",
+    "macro": "跟随宏键",
+    "teleport_toggle": "自动过图",
+    "teleport": "传送菜单键",
+}
+
+
+def describe_binding_issue(issue):
+    """把 validate_binding_set() 的一条问题翻成中文提示（配置加载 / 对话框 / 引擎共用）。"""
+    kind = issue.get("kind")
+    mods, vk = issue.get("mods", 0), issue.get("vk", 0)
+    other = issue.get("other")
+    if kind == "space":
+        return "空格在跟随模式下固定放行，不能设为快捷键"
+    if kind == "move":
+        return "该按键是移动键，不能设为快捷键（可在“移动键”分页修改）"
+    if kind == "duplicate":
+        return "快捷键冲突：%s 已被“%s”占用，请更换或先清除" % (
+            format_binding(mods, vk), BINDING_KEY_NAMES.get(other, other or "其他功能"))
+    if kind == "whitelist":
+        return "快捷键冲突：%s 已在跟随放行单键槽位中" % format_binding(mods, vk)
+    if kind == "ground":
+        return "快捷键冲突：%s 已在场地技能宏槽位 %d 中" % (format_binding(mods, vk), (issue.get("slot") or 0) + 1)
+    return "键位冲突：%s" % format_binding(mods, vk)
+
+
+def validate_binding_set(bindings, move_keys=(), follow_whitelist=(), ground_macros=()):
+    """快捷键合法性与冲突的唯一事实源（无副作用）。
+
+    bindings: {key: (mods, vk)}，key 见 HOTKEY_BINDING_KEYS；vk 为 0 表示未绑定。
+    返回问题列表 [{"key","kind","other","mods","vk","slot"}]，kind ∈ space/move/duplicate/whitelist/ground。
+    重复绑定时两个 key 各报一条（other 指向对方），便于任意一侧查询自己的冲突。
+    """
+    out = []
+    pairs = {}
+    moves = set(int(v) for v in (move_keys or ()) if v)
+    wl = set((int(m) & 7, int(v)) for m, v in (follow_whitelist or ()) if v)
+    grounds = [((int(s.get("mods", 0)) & 7), int(s.get("vk", 0) or 0)) for s in (ground_macros or ())]
+    for key in HOTKEY_BINDING_KEYS:
+        mods, vk = bindings.get(key, (0, 0))
+        mods = int(mods or 0) & 7
+        vk = int(vk or 0)
+        if not vk:
+            continue
+        pair = (mods, vk)
+        if mods == 0 and vk == VK_SPACE:
+            out.append({"key": key, "kind": "space", "other": None, "mods": mods, "vk": vk, "slot": None})
+            continue
+        if mods == 0 and vk in moves:
+            out.append({"key": key, "kind": "move", "other": None, "mods": mods, "vk": vk, "slot": None})
+            continue
+        if pair in pairs:
+            prev = pairs[pair]
+            out.append({"key": key, "kind": "duplicate", "other": prev, "mods": mods, "vk": vk, "slot": None})
+            out.append({"key": prev, "kind": "duplicate", "other": key, "mods": mods, "vk": vk, "slot": None})
+            continue
+        pairs[pair] = key
+        if pair in wl:
+            out.append({"key": key, "kind": "whitelist", "other": None, "mods": mods, "vk": vk, "slot": None})
+            continue
+        for i, gp in enumerate(grounds):
+            if gp == pair:
+                out.append({"key": key, "kind": "ground", "other": None, "mods": mods, "vk": vk, "slot": i})
+                break
+    return out
 
 
 def _load_hotkey_pair(d, cfg, issues, mods_key, vk_key):
@@ -879,27 +971,30 @@ def load_config_with_issues():
             cfg["teleport_profiles"] = sanitize_teleport_profiles(d.get("teleport_profiles"))
         elif "teleport_profiles" in d:
             issues.append("警告：配置项 teleport_profiles 类型错误，已使用默认值")
-        # 旧版配置迁移：把全局 teleport_unlocked/teleport_housing 归到绑定小号角色的 profile
-        legacy_unlocked = cfg.get("teleport_unlocked", []) or []
-        legacy_housing = cfg.get("teleport_housing", []) or []
-        legacy_key = cfg.get("teleport_alt_name") or cfg.get("teleport_main_name") or ""
-        if legacy_key and (legacy_unlocked or legacy_housing) and legacy_key not in cfg["teleport_profiles"]:
-            cfg["teleport_profiles"][legacy_key] = sanitize_teleport_profile({
-                "unlocked": legacy_unlocked, "housing": legacy_housing})
-        # 定点留守默认 G：若与已配置的其他快捷键/放行键/移动键冲突则自动停用，避免抢键
-        park_m, park_v = cfg["park_hotkey_mods"], cfg["park_hotkey_vk"]
-        if park_v:
-            others = [
-                (cfg["hotkey_mods"], cfg["hotkey_vk"]),
-                (cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]),
-                (cfg["follow_macro_mods"], cfg["follow_macro_vk"]),
-                (cfg["teleport_mods"], cfg["teleport_vk"]),
-            ]
-            others += [(0, vk) for vk in cfg["move_keys"] if vk]
-            others += [(m, v) for m, v in cfg["follow_whitelist"] if v]
-            others += [(s.get("mods", 0), s.get("vk", 0)) for s in cfg["ground_macros"] if s.get("vk")]
-            if (park_m, park_v) in others:
+        # 旧版配置迁移：唯一实现在 migrate_legacy_teleport_profiles()，界面不再重复迁移
+        cfg = migrate_legacy_teleport_profiles(cfg)
+        # 键位校验单一事实源：定点留守冲突时自动停用（含自动过图），其余冲突只告警不擅自改值
+        bindings = {
+            "toggle": (cfg["hotkey_mods"], cfg["hotkey_vk"]),
+            "follow": (cfg["follow_hotkey_mods"], cfg["follow_hotkey_vk"]),
+            "park": (cfg["park_hotkey_mods"], cfg["park_hotkey_vk"]),
+            "macro": (cfg["follow_macro_mods"], cfg["follow_macro_vk"]),
+            "teleport_toggle": (cfg["teleport_toggle_hotkey_mods"], cfg["teleport_toggle_hotkey_vk"]),
+            "teleport": (cfg["teleport_mods"], cfg["teleport_vk"]),
+        }
+        seen_msgs = set()
+        for issue in validate_binding_set(
+                bindings, cfg.get("move_keys", ()), cfg.get("follow_whitelist", ()),
+                cfg.get("ground_macros", ())):
+            if issue["key"] == "park":
                 cfg["park_hotkey_mods"], cfg["park_hotkey_vk"] = 0, 0
+                msg = "警告：配置项键位冲突，已自动停用定点留守 —— %s" % describe_binding_issue(issue)
+            else:
+                msg = "警告：配置项键位冲突 —— %s" % describe_binding_issue(issue)
+            if msg in seen_msgs:
+                continue
+            seen_msgs.add(msg)
+            issues.append(msg)
     except Exception as e:
         issues.append("警告：解析配置时出现未预期错误（%s: %s）；已保留已读取字段与其余默认值" % (type(e).__name__, e))
     return cfg, issues

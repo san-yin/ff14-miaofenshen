@@ -14,57 +14,90 @@ from .common import D_CALLS, D_CAPTURE, D_DATA, D_ENABLED, D_EXTRA, D_FEED, D_LA
 
 
 # -------------------- PE 导入表 / 进程模块辅助（用于 IAT hook） --------------------
+class PeFormatError(ValueError):
+    """PE 结构不完整或越界（文件截断、RVA 非法、非 PE32+），消息可直接展示给用户。"""
+
+
+def _pe_unpack(fmt, data, off, what):
+    """按结构大小先校验文件范围再解包，越界抛 PeFormatError，不再冒出裸 struct.error。"""
+    size = struct.calcsize(fmt)
+    if off < 0 or off + size > len(data):
+        raise PeFormatError("%s越界：偏移 0x%X 需要 %d 字节，文件只有 %d 字节（可能被截断）"
+                            % (what, off, size, len(data)))
+    return struct.unpack_from(fmt, data, off)
+
+
 def _pe_cstr(data, off):
+    if off is None or off < 0 or off >= len(data):
+        return ""
     end = data.find(b"\x00", off)
     return data[off:end].decode("ascii", "replace") if end > off else ""
 
 
 def parse_exe_iat(path):
-    """解析 exe 的导入表，返回 {(dll_lower, func_name): IAT RVA}（结果按路径缓存）。"""
+    """解析 exe 的导入表，返回 {(dll_lower, func_name): IAT RVA}（结果按路径缓存）。
+
+    结构不完整（截断、越界、RVA 无法映射到节、非 PE32+）时抛 PeFormatError 并说明具体位置；
+    合法但没有导入表的文件返回空字典。
+    """
     cached = _IAT_CACHE.get(path)
     if cached is not None:
         return cached
-    data = open(path, "rb").read()
-    pe = struct.unpack_from("<I", data, 0x3C)[0]
-    nsec = struct.unpack_from("<H", data, pe + 6)[0]
-    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    with open(path, "rb") as fp:
+        data = fp.read()
+    if len(data) < 0x40:
+        raise PeFormatError("文件过小（%d 字节），不是有效的 PE" % len(data))
+    pe = _pe_unpack("<I", data, 0x3C, "DOS 头 e_lfanew")[0]
+    if _pe_unpack("<4s", data, pe, "PE 签名")[0] != b"PE\x00\x00":
+        raise PeFormatError("PE 签名无效（e_lfanew=0x%X）" % pe)
+    nsec = _pe_unpack("<H", data, pe + 6, "节数量")[0]
+    optsz = _pe_unpack("<H", data, pe + 20, "可选头长度")[0]
     opt = pe + 24
-    imp_rva = struct.unpack_from("<I", data, opt + 112 + 8)[0]
+    if _pe_unpack("<H", data, opt, "可选头 Magic")[0] != 0x20B:
+        raise PeFormatError("不是 PE32+（x64）文件，无法解析导入表")
+    imp_rva = _pe_unpack("<I", data, opt + 112 + 8, "导入表 RVA")[0]
     secs = []
     so = opt + optsz
     for i in range(nsec):
-        vs, va, rawsz, rawptr = struct.unpack_from("<IIII", data, so + i * 40 + 8)
+        vs, va, rawsz, rawptr = _pe_unpack("<IIII", data, so + i * 40 + 8, "第 %d 个节头" % i)
         secs.append((va, vs, rawptr, rawsz))
 
-    def rva2off(rva):
+    def rva2off(rva, what):
         for va, vs, rawptr, rawsz in secs:
             if va <= rva < va + max(vs, rawsz):
-                return rawptr + (rva - va)
-        return None
+                off = rawptr + (rva - va)
+                if off >= len(data):
+                    raise PeFormatError("%s的文件偏移 0x%X 超出文件大小 0x%X（文件可能被截断）"
+                                        % (what, off, len(data)))
+                return off
+        raise PeFormatError("%s的 RVA 0x%X 无法映射到任何节（文件可能被截断或 RVA 非法）"
+                            % (what, rva))
 
     out = {}
-    off = rva2off(imp_rva)
-    while off is not None:
-        ilt, ts, fc, name_rva, iat = struct.unpack_from("<IIIII", data, off)
+    if not imp_rva:
+        _IAT_CACHE[path] = out
+        return out
+    off = rva2off(imp_rva, "导入表")
+    while True:
+        ilt, ts, fc, name_rva, iat = _pe_unpack("<IIIII", data, off, "导入描述符")
         if not (ilt or name_rva or iat):
             break
-        noff = rva2off(name_rva)
-        dll = _pe_cstr(data, noff).lower() if noff else "?"
-        t = rva2off(ilt) if ilt else rva2off(iat)
+        if not iat:
+            raise PeFormatError("导入描述符缺少 IAT RVA（偏移 0x%X）" % off)
+        dll = _pe_cstr(data, rva2off(name_rva, "DLL 名称")).lower() if name_rva else "?"
+        t = rva2off(ilt, "导入查找表") if ilt else rva2off(iat, "导入地址表")
         idx = 0
-        if t:
-            while True:
-                val = struct.unpack_from("<Q", data, t)[0]
-                if val == 0:
-                    break
-                if val & (1 << 63):
-                    fname = "ord#%d" % (val & 0xFFFF)
-                else:
-                    fo = rva2off(val & 0x7FFFFFFF)
-                    fname = _pe_cstr(data, fo + 2) if fo else "?"
-                out[(dll, fname)] = iat + idx * 8
-                idx += 1
-                t += 8
+        while True:
+            val = _pe_unpack("<Q", data, t, "导入查找表项")[0]
+            if val == 0:
+                break
+            if val & (1 << 63):
+                fname = "ord#%d" % (val & 0xFFFF)
+            else:
+                fname = _pe_cstr(data, rva2off(val & 0x7FFFFFFF, "导入函数名") + 2)
+            out[(dll, fname)] = iat + idx * 8
+            idx += 1
+            t += 8
         off += 20
     _IAT_CACHE[path] = out
     return out
@@ -259,6 +292,90 @@ def discover_dinput_vtables():
     return out
 
 
+# -------------------- 残留注入只读自检（F24） --------------------
+_MEM_COMMIT = 0x1000
+_MEM_IMAGE = 0x1000000
+_MEM_MAPPED = 0x40000
+_MEM_PRIVATE = 0x20000
+
+
+class _MemoryBasicInformation(ctypes.Structure):
+    _fields_ = [("BaseAddress", ctypes.c_void_p), ("AllocationBase", ctypes.c_void_p),
+                ("AllocationProtect", wintypes.DWORD), ("PartitionId", wintypes.WORD),
+                ("RegionSize", ctypes.c_size_t), ("State", wintypes.DWORD),
+                ("Protect", wintypes.DWORD), ("Type", wintypes.DWORD)]
+
+
+kernel32.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p,
+                                   ctypes.POINTER(_MemoryBasicInformation), ctypes.c_size_t]
+kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+
+
+def _read_qword(h, addr):
+    """读目标进程 8 字节；失败返回 None。"""
+    buf = ctypes.create_string_buffer(8)
+    n = ctypes.c_size_t()
+    if not kernel32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, 8, ctypes.byref(n)):
+        return None
+    return struct.unpack("<Q", buf.raw)[0]
+
+
+def _query_region_type(h, addr):
+    """返回地址所在已提交内存的类型（MEM_IMAGE / MEM_PRIVATE / MEM_MAPPED）；查不到返回 None。"""
+    mbi = _MemoryBasicInformation()
+    if not kernel32.VirtualQueryEx(h, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)):
+        return None
+    if mbi.State != _MEM_COMMIT:
+        return None
+    return int(mbi.Type)
+
+
+def classify_vtable_slot(cur, expected, region_type):
+    """判定目标进程 vtable 槽位是否可信（纯逻辑，方便单测）：
+    ok（等于 dinput8 原始函数）/ leftover（指向私有或映射内存，疑似上一位进程残留补丁）/
+    foreign（指向别的映像，多为版本差异或第三方 hook）/ unknown（读不到或不是已提交内存）。"""
+    if not cur:
+        return "unknown"
+    if cur == expected:
+        return "ok"
+    if region_type is None:
+        return "unknown"
+    if region_type & _MEM_IMAGE:
+        return "foreign"
+    if region_type & (_MEM_PRIVATE | _MEM_MAPPED):
+        return "leftover"
+    return "unknown"
+
+
+def probe_target_vtable(pid, vt):
+    """只读检查目标进程 IDirectInputDevice8W/A 的 slot10 / slot7 是否被残留补丁占用。
+    返回 (state, detail)，state ∈ ok / leftover / foreign / unknown。绝不写入目标进程。"""
+    try:
+        h = kernel32.OpenProcess(0x0410, False, int(pid))  # QUERY_INFORMATION | VM_READ
+    except Exception:
+        h = None
+    if not h:
+        return "unknown", "无法打开进程"
+    try:
+        for name in ("w_vtable", "a_vtable"):
+            label = name[0]
+            for off, expect in ((80, vt["slot10"]), (56, vt[label + "_slot7"])):
+                cur = _read_qword(h, vt[name] + off)
+                if cur is None:
+                    return "unknown", "读取 vtable 失败"
+                state = classify_vtable_slot(cur, expect, _query_region_type(h, cur))
+                if state == "leftover":
+                    return "leftover", "slot@0x%X → 0x%X（私有内存）" % (vt[name] + off, cur)
+                if state == "foreign":
+                    return "foreign", "slot@0x%X → 0x%X（其他映像）" % (vt[name] + off, cur)
+    finally:
+        try:
+            kernel32.CloseHandle(h)
+        except Exception:
+            pass
+    return "ok", ""
+
+
 class InjectedClient:
     """单个 FF14 进程内的 DirectInput GetDeviceData hook 管理对象。"""
 
@@ -276,6 +393,8 @@ class InjectedClient:
         self.role = None
         self.queue = collections.deque()
         self.inflight = None
+        self.inflight_at = 0.0
+        self._stuck_logged = False
         self.rbutton_sent = False
         self.pending_dx = 0
         self.pending_dy = 0
@@ -379,11 +498,10 @@ class InjectedClient:
             self.iat_summary.append((os.path.basename(path).lower(), count))
 
     def _read_qword(self, addr):
-        buf = ctypes.create_string_buffer(8)
-        n = ctypes.c_size_t()
-        if not kernel32.ReadProcessMemory(self.h, addr, buf, 8, ctypes.byref(n)):
+        val = _read_qword(self.h, addr)
+        if val is None:
             raise RuntimeError("ReadProcessMemory 失败（错误码 %d）" % ctypes.get_last_error())
-        return struct.unpack("<Q", buf.raw)[0]
+        return val
 
     def _wpm(self, addr, data):
         n = ctypes.c_size_t()
@@ -414,6 +532,8 @@ class InjectedClient:
     def set_role(self, role):
         self.queue.clear()
         self.inflight = None
+        self.inflight_at = 0.0
+        self._stuck_logged = False
         self.rbutton_sent = False
         self.pending_dx = 0
         self.pending_dy = 0

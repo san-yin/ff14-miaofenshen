@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 
 from ..common import DEFAULT_MOVE_KEYS, FOLLOW_MACRO_COPY_HINT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, VK_BACK, VK_DELETE, VK_F10, VK_G, VK_SPACE, clear_window_layered_style, format_binding, format_hotkey, format_wl_entry, get_work_area, guard_iconic_repaint_flash, normalize_wl_entry, scale_px, vk_display_name
-from ..config import AETHERITE_CATALOG, HOUSING_SLOTS, HOUSING_WARDS, HOUSING_WARD_TO_MAP, build_ground_macro_template, build_housing_from_teleport_list, default_config, default_ground_slot, normalize_ground_placeholder, normalize_move_key, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profile, sanitize_teleport_profiles, sanitize_whitelist
+from ..config import AETHERITE_CATALOG, HOUSING_SLOTS, HOUSING_WARDS, HOUSING_WARD_TO_MAP, build_ground_macro_template, build_housing_from_teleport_list, default_config, default_ground_slot, describe_binding_issue, normalize_ground_placeholder, normalize_move_key, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profile, sanitize_teleport_profiles, sanitize_whitelist, validate_binding_set
 from ..memory import detect_ffxiv_character_names, get_last_detected_character_names, read_character_teleport_data, read_teleport_data_for_names
 from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FAINT, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_CARD_TITLE, UI_FONT_SMALL, UI_INPUT_BG, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SPACE_SM, UI_SUCCESS, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_TEXT, UI_TIP_BG, UI_TIP_BORDER, UI_WARN, UI_WARN_DARK
 from .widgets import Card, Pill, ScrollFrame, bind_accordion_header, bind_wraplength, copy_follow_macro, make_dialog_footer, make_dialog_header, make_flat_button, make_focusable, make_form_row, make_info_block, make_keycap, set_activation_guard, set_button_enabled, set_button_kind, set_pill, setup_ttk_styles, style_tab_button
@@ -222,9 +222,13 @@ class KeySettingsDialog:
         except Exception:
             pass
 
-    def _focus_btn(self, btn, base_bg=None, focus_color=UI_PRIMARY):
+    def _focus_btn(self, btn, base_bg=None, focus_color=UI_PRIMARY, always_active=False):
         make_focusable(btn, base_bg=base_bg, focus_color=focus_color)
-        set_activation_guard(btn, lambda: self.recording_target is None)
+        if always_active:
+            # 取消类按钮不套录制守卫：录制中也要能用键盘退出
+            set_activation_guard(btn, lambda: True)
+        else:
+            set_activation_guard(btn, lambda: self.recording_target is None)
         return btn
 
     @staticmethod
@@ -459,10 +463,6 @@ class KeySettingsDialog:
             "跟随模式中：未加入放行白名单的透传键会触发自动切回同步；已加入白名单则照常转发且不退出跟随。忍者“缩地”等位移落点不保证精确。")
         gm_box2.pack(fill="x", pady=(scale_px(8), 0))
 
-        self.status_lbl = tk.Label(content, text="", bg=UI_BG, fg=UI_MUTED_STRONG,
-                                   font=UI_FONT_SMALL, anchor="w", justify="left")
-        self.status_lbl.pack(fill="x", padx=scale_px(20), pady=(scale_px(10), 0))
-        bind_wraplength(self.status_lbl, content, margin=40)
         tk.Label(content, text="提示：鼠标侧键 4/5 请在游戏内绑定为对应快捷键（不属于软件键位）。",
                  bg=UI_BG, fg=UI_MUTED_STRONG, font=UI_FONT_SMALL, anchor="w").pack(
                      fill="x", padx=scale_px(20), pady=(scale_px(4), scale_px(10)))
@@ -480,9 +480,15 @@ class KeySettingsDialog:
         cancel_btn = make_flat_button(self.footer, "取消", self._on_cancel, "secondary",
                                       font=UI_FONT_BODY, padx=14, pady=7)
         cancel_btn.pack(side="right", padx=(0, 8))
-        self._focus_btn(cancel_btn)
+        self._focus_btn(cancel_btn, always_active=True)
         tk.Frame(parent, bg=UI_BORDER, height=1).pack(side="bottom", fill="x",
                                                     padx=scale_px(20), before=self.scroll)
+        # 状态行常驻底框：放在按钮栏上方、分隔线之上，任何页签与滚动位置都可见
+        self.status_lbl = tk.Label(parent, text="", bg=UI_BG, fg=UI_MUTED_STRONG,
+                                   font=UI_FONT_SMALL, anchor="w", justify="left")
+        self.status_lbl.pack(side="bottom", fill="x", padx=scale_px(20),
+                             pady=(scale_px(6), scale_px(2)), before=self.scroll)
+        bind_wraplength(self.status_lbl, parent, margin=40)
 
     def _switch_tab(self, key):
         self.active_tab = key
@@ -600,20 +606,13 @@ class KeySettingsDialog:
         return out
 
     def _check_hotkey_conflict(self, target, mods, vk):
-        mods &= 7
-        if mods == 0 and vk == VK_SPACE:
-            return "空格在跟随模式下固定放行，不能设为快捷键"
-        if mods == 0 and vk in self.draft["move"]:
-            return "该按键是移动键，不能设为快捷键（可在“移动键”分页修改）"
-        for key, m, v in self._other_bindings(target):
-            if (m, v) == (mods, vk):
-                return "快捷键冲突：%s 已被“%s”占用，请更换或先清除" % (format_hotkey(mods, vk), self._name(key))
-        for m, v in self.draft["wl"]:
-            if v and (m, v) == (mods, vk):
-                return "快捷键冲突：%s 已在跟随放行单键槽位中" % format_hotkey(mods, vk)
-        for i, slot in enumerate(self.draft["ground"]):
-            if slot.get("vk") and (slot.get("mods", 0), slot.get("vk")) == (mods, vk):
-                return "快捷键冲突：%s 已在场地技能宏槽位 %d 中" % (format_hotkey(mods, vk), i + 1)
+        """冲突判定统一走 config.validate_binding_set（与配置加载、引擎 setter 共用一套规则）。"""
+        bindings = {key: tuple(self.draft[key]) for key, _t, _s in self.HOTKEYS}
+        bindings[target] = (int(mods) & 7, int(vk))
+        for issue in validate_binding_set(
+                bindings, self.draft["move"], self.draft["wl"], self.draft["ground"]):
+            if issue["key"] == target:
+                return describe_binding_issue(issue)
         return None
 
     def _check_wl_conflict(self, idx, mods, vk):
@@ -850,7 +849,7 @@ class KeySettingsDialog:
             messagebox.showwarning("请先停止同步", "同步正在运行，请先停止同步后再保存键位。", parent=self.top)
             return
         self._sync_ground_draft_from_vars()
-        self.app.apply_key_settings({
+        ok, err = self.app.apply_key_settings({
             "hotkey_mods": self.draft["toggle"][0], "hotkey_vk": self.draft["toggle"][1],
             "follow_hotkey_mods": self.draft["follow"][0], "follow_hotkey_vk": self.draft["follow"][1],
             "park_hotkey_mods": self.draft["park"][0], "park_hotkey_vk": self.draft["park"][1],
@@ -862,19 +861,33 @@ class KeySettingsDialog:
             "move_keys": sanitize_move_keys(self.draft["move"]),
             "ground_macros": sanitize_ground_macros(self.draft["ground"]),
         })
+        if not ok:
+            msg = "键位已应用，但保存失败：%s（重启后会丢失，请检查程序目录是否可写）" % (err or "未知原因")
+            if self._embedded:
+                self._set_status(msg, UI_WARN)
+            else:
+                messagebox.showwarning("保存失败", msg, parent=self.top)
+            return
         if self._embedded:
             self._set_status("键位已保存并应用", UI_SUCCESS)
             return
         self._close()
 
     def _on_cancel(self):
+        """取消：结束录制并放弃未保存修改；内嵌模式关闭整个设置窗口，独立模式销毁弹窗。"""
         self._stop_recording()
+        if self._embedded:
+            self.app._close_settings()
+            return
         self._close()
 
     def _close(self):
-        self._closed = True
+        """统一关闭出口：先结束录制；内嵌面板只刷新，窗口由设置窗口的拥有者销毁。"""
+        self._stop_recording()
         if self._embedded:
+            self._refresh()
             return
+        self._closed = True
         self.app.key_dialog = None
         try:
             self.top.grab_release()

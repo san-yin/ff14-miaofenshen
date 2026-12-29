@@ -11,9 +11,9 @@ import time
 import traceback
 import ctypes.wintypes as wintypes
 
-from .common import APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, HC_ACTION, HOOKPROC, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2, MSLLHOOKSTRUCT, RAWINPUTDEVICE, RIDEV_INPUTSINK, RID_INPUT, VK_BACK, VK_DELETE, VK_ESCAPE, VK_F10, VK_F12, VK_F9, VK_G, VK_RCONTROL, VK_RMENU, VK_SPACE, WATCHDOG_MIN_RAW_NET, WATCHDOG_WINDOW_SEC, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WNDPROC, analyze_cursor_samples, clip_confined, cursor_showing, describe_hwnd, diag_log, enumerate_ffxiv_windows, format_binding, format_hotkey, force_foreground_window, get_clip_rect, get_fg_capture_hwnd, get_virtual_screen_rect, get_work_area, hotkey_mod_bit, kernel32, post_key_message, release_cursor_clip, release_window_mouse, user32, vk_display_name, window_pid, winmm
-from .config import CALIB_DEFAULT_DEVIATION, HOUSING_MAP_NAMES, HOUSING_TERRITORY_WARDS, _teleport_entry_matches_main, build_ground_macro_text, format_aetherite_entry, normalize_calib_strategy, resolve_fc_house_teleport, resolve_teleport_target_from_teleport_list, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_whitelist
-from .inject import InjectedClient, discover_dinput_vtables
+from .common import APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, D_CALLS, D_FEED, D_VALID, HC_ACTION, HOOKPROC, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2, MSLLHOOKSTRUCT, RAWINPUTDEVICE, RIDEV_INPUTSINK, RID_INPUT, VK_BACK, VK_DELETE, VK_ESCAPE, VK_F10, VK_F12, VK_F9, VK_G, VK_RCONTROL, VK_RMENU, VK_SPACE, WATCHDOG_MIN_RAW_NET, WATCHDOG_WINDOW_SEC, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WNDPROC, analyze_cursor_samples, clip_confined, cursor_showing, describe_hwnd, diag_log, enumerate_ffxiv_windows, format_binding, format_hotkey, force_foreground_window, get_clip_rect, get_fg_capture_hwnd, get_virtual_screen_rect, get_work_area, hotkey_mod_bit, kernel32, post_key_message, release_cursor_clip, release_window_mouse, user32, vk_display_name, window_pid, winmm
+from .config import CALIB_DEFAULT_DEVIATION, HOUSING_MAP_NAMES, HOUSING_TERRITORY_WARDS, _teleport_entry_matches_main, build_ground_macro_text, describe_binding_issue, format_aetherite_entry, normalize_calib_strategy, resolve_fc_house_teleport, resolve_teleport_target_from_teleport_list, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_whitelist, validate_binding_set
+from .inject import InjectedClient, discover_dinput_vtables, probe_target_vtable
 from .memory import CALIB_BLOCKED_VKS, CALIB_CONNECT_BACKOFF, CALIB_READ_BACKOFF, CALIB_STOP_DIST, CALIB_STUCK_COOLDOWN, CALIB_SWITCH_GRACE, CALIB_TICK, CALIB_TRAIL_GAP, CALIB_TRAIL_MAX_AGE, CALIB_TURN_PIVOT, CALIB_TURN_START, CALIB_TURN_STOP, CALIB_TURN_WALK_ON, FF14Memory, INVITE_CONFIRM_POLL, INVITE_CONFIRM_RETRIES, INVITE_CONFIRM_VK, INVITE_CONFIRM_WAIT, INVITE_RETRY_GAP, INVITE_SELECT_GAP, INVITE_SELECT_PRESSES, INVITE_SELECT_VK, INVITE_STABLE_READS, INVITE_STATUS_HOLD, INVITE_TICK, TELEPORT_CLOSE_WAIT, TELEPORT_CONFIRM_RETRIES, TELEPORT_CONFIRM_WAIT, TELEPORT_FAIL_COOLDOWN, TELEPORT_LAND_TIMEOUT, TELEPORT_MENU_TIMEOUT, TELEPORT_NAV_DOWN_VK, TELEPORT_NAV_GAP, TELEPORT_NAV_HOLD, TELEPORT_NAV_OK_VK, TELEPORT_NAV_RETRIES, TELEPORT_NAV_SETTLE, TELEPORT_OPEN_WAIT, TELEPORT_RETRY_GRACE, TELEPORT_SELECTION_TIMEOUT, TELEPORT_STABLE, TELEPORT_TICK, TELEPORT_FLAG_STALE, VK_LEFT, VK_RIGHT, VK_W, _wrap_pi, parse_select_yesno_prompt
 from .telemetry import TeleportTelemetry
 
@@ -88,6 +88,10 @@ def decide_teleport_invite(target_name, main_name, alt_name, member_names, local
     return True, "本地另一绑定角色 %s 在队伍内" % other
 
 
+# Raw Input 队列软上限：满后丢弃最新事件（F19 诊断点，改语义前先看 raw_dropped）
+RAW_QUEUE_LIMIT = 4000
+
+
 # -------------------- 同步引擎 --------------------
 class SyncEngine:
     """负责全局键盘/鼠标监听、后台消息转发与 DirectInput 原生鼠标同步。"""
@@ -105,17 +109,36 @@ class SyncEngine:
 
         # 鼠标视角/滚轮原生同步（外部 Raw Input 捕获前台鼠标 -> 注入后台 GetDeviceData 喂事件）
         self.sync_mouse = True
-        self._clients = {}  # hwnd -> InjectedClient（仅鼠标同步工作线程访问）
+        self._clients = {}  # hwnd -> InjectedClient（读写统一受 _clients_lock 保护）
+        self._clients_lock = threading.RLock()
+        # 鼠标同步诊断（只读统计，用于排查“注入成功但不跟随”；不参与任何判断）
+        self._diag = {"raw_events": 0, "motion_events": 0, "fed_events": 0,
+                      "feed_pids": [], "feed_at": 0.0, "raw_dropped": 0}
         self._fg_rbutton_down = False
         self._raw_rbutton_down = False  # Raw Input 捕获的物理右键状态（看门狗豁免用，不依赖 GetAsyncKeyState）
         self._inject_fail_until = {}
         self._inject_delay_until = {}
+        # F21：DirectInput vtable 发现失败会让原生鼠标同步整体不可用，按全局状态聚合，不按窗口刷屏
+        self._dinput_state = "unknown"   # unknown（还没试过）/ ok / error（偶发失败）/ unavailable（持续失败）
+        self._dinput_fails = 0
+        self._dinput_last_error = ""
+        self._dinput_retry_at = 0.0
+        self._dinput_retry_delay = 15.0
+        self._dinput_unavailable_after = 3
+        # 残留注入自检（F24）：目标进程留着上一位死进程的补丁时按 PID 冷却跳过，避免反复失败刷日志
+        self._leftover_until = {}
+        self._leftover_warned = set()
         self._raw_events = collections.deque(maxlen=4096)
+        self._raw_drop_log_at = 0.0  # F19：队列满丢弃提示的节流时间
+        # F20：键盘 LL 回调耗时统计（只读诊断，不参与任何按键判断）
+        self._hook_timing = {"calls": 0, "total": 0.0, "max": 0.0,
+                             "over_5ms": 0, "over_20ms": 0}
         self._raw_thread = None
         self._raw_hwnd = None
         self._raw_wp = None
         self._raw_ready = threading.Event()
         self._last_fg = None
+        self._fg_changed_at = 0.0
         self._raw_move_px = 0  # Raw Input 累计绝对位移量（看门狗诊断用）
         self._raw_dx = 0       # Raw Input 累计水平净位移（区分方向性移动与来回抖动）
         self._raw_dy = 0       # Raw Input 累计垂直净位移
@@ -183,6 +206,7 @@ class SyncEngine:
         self._running = False
         self._hook_thread = None
         self._hook_tid = None
+        self._hook_leak = False  # 停止超时后钩子线程仍未退出（F12 诊断，不参与行为）
         self._hhook = None
         self._hook_callback = None
         self._mouse_thread = None
@@ -191,6 +215,8 @@ class SyncEngine:
         self._mouse_callback = None
         self._sync_thread = None
         self._last_status_time = 0.0
+        self._post_fail_count = 0
+        self._post_fail_last = {}
         self.ui_hwnd = 0  # 主程序窗口句柄（光标锁定应急恢复时用于强制切换前台）
         self.watchdog_stats = {
             "last_kind": "", "last_at": 0.0, "last_recovery_at": 0.0,
@@ -224,6 +250,11 @@ class SyncEngine:
 
     def stop(self):
         self._running = False
+        # F14：退出 / 异常兜底路径（atexit、excepthook）不经界面取消，这里显式结束录制态，
+        # 否则残留 _capture_target 会让钩子继续按“录制中”吞键，也违反“录制进出同一出口”。
+        with self.lock:
+            self._capture_target = None
+            self._capture_up_vk = None
         if self.invite_accepter is not None:
             self.invite_accepter.stop()
             self.invite_accepter = None
@@ -246,6 +277,15 @@ class SyncEngine:
                     break
                 user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
                 th.join(0.1)
+        if th is not None and th.is_alive():
+            # 键盘钩子线程没按时退出：保留 tid/线程引用，让下次 stop() 或重新 start 前还能再等一次，
+            # 不强行从别的线程 UnhookWindowsHookEx（跨线程摘钩容易留下悬挂回调）。
+            self._hook_leak = True
+            diag_log("键盘钩子线程未在超时内退出（tid=%s）" % tid)
+            self.log("键盘钩子线程未按时退出，已保留稍后重试")
+        else:
+            self._hook_thread = None
+            self._hook_tid = None
         if self._sync_thread:
             self._sync_thread.join(2.0)
             self._sync_thread = None
@@ -353,7 +393,7 @@ class SyncEngine:
             self.calibrating.add(hwnd)
         if to_release:
             items = [(hwnd, vk, s, e, sy, True) for vk, (s, e, sy) in to_release.items()]
-            self._dispatch_post(items)
+            self._report_post_failures(self._dispatch_post(items), "校准接管释放走位键")
             self.log("自动校准接管走位：已释放窗口 PID %d 的 %d 个移动键" % (
                 window_pid(hwnd), len(items)))
 
@@ -381,6 +421,17 @@ class SyncEngine:
     def set_hotkeys(self, hotkey_mods, hotkey_vk, follow_mods, follow_vk, macro_mods, macro_vk,
                     park_mods=0, park_vk=VK_G,
                     teleport_toggle_mods=0, teleport_toggle_vk=VK_F10):
+        bindings = {
+            "toggle": (hotkey_mods, hotkey_vk),
+            "follow": (follow_mods, follow_vk),
+            "park": (park_mods, park_vk),
+            "macro": (macro_mods, macro_vk),
+            "teleport_toggle": (teleport_toggle_mods, teleport_toggle_vk),
+        }
+        with self.lock:
+            bindings["teleport"] = (self.teleport_mods, self.teleport_vk)
+            self._warn_binding_conflicts(validate_binding_set(
+                bindings, self.move_keys, self.follow_whitelist, self.ground_macros))
         with self.lock:
             self.hotkey_mods = hotkey_mods & 7
             self.hotkey_vk = hotkey_vk
@@ -399,19 +450,47 @@ class SyncEngine:
             self._capture_target = None
             self._capture_up_vk = None
 
+    def _warn_binding_conflicts(self, issues):
+        """键位 setter 的校验提示：与配置加载、键位面板共用同一套判定与文案。"""
+        if not issues:
+            return
+        seen = set()
+        for issue in issues:
+            msg = "键位设置校验：%s" % describe_binding_issue(issue)
+            if msg in seen:
+                continue
+            seen.add(msg)
+            self.log(msg)
+
     def begin_hotkey_capture(self, target="toggle"):
+        # 进入录制前对称清理：仍在转发的按键先补抬起，再清按键/吞键状态，
+        # 否则录制期间松开的按键被吞掉，游戏里会留下“幽灵按住”。
+        self._reset_capture_state("进入快捷键录制")
         with self.lock:
             self._capture_target = target
             self._capture_up_vk = None
             self._hotkey_down = False
             self._follow_down = False
             self._park_down = False
+            self._teleport_toggle_down = False
             self._held_mods.clear()
 
     def cancel_hotkey_capture(self):
+        self._reset_capture_state("退出快捷键录制")
         with self.lock:
             self._capture_target = None
             self._capture_up_vk = None
+
+    def _reset_capture_state(self, reason):
+        """录制态进/出共用的幂等清理：抬起残留按键并重置按键状态。"""
+        self._release_all(reason)
+        with self.lock:
+            self._last_down.clear()
+            self._ground_swallowed.clear()
+            self._hotkey_down = False
+            self._follow_down = False
+            self._park_down = False
+            self._teleport_toggle_down = False
 
     def _current_mods(self):
         mods = 0
@@ -770,6 +849,18 @@ class SyncEngine:
         self._hhook = None
 
     def _hook_proc(self, nCode, wParam, lParam):
+        """键盘 LL 回调入口：只做耗时采样，实际处理在 _hook_proc_inner。
+
+        包裹层为 F20 真机 4.9 采集“回调总工作量”，包裹自身开销（微秒级）同样计入统计，
+        不影响任何按键判断与转发结果。
+        """
+        t0 = time.perf_counter()
+        try:
+            return self._hook_proc_inner(nCode, wParam, lParam)
+        finally:
+            self._note_hook_elapsed(time.perf_counter() - t0)
+
+    def _hook_proc_inner(self, nCode, wParam, lParam):
         try:
             if nCode == HC_ACTION:
                 kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
@@ -987,7 +1078,7 @@ class SyncEngine:
                     if h in self._sent_down and not self._sent_down[h]:
                         self._sent_down.pop(h, None)
             if items:
-                self._dispatch_post(items)
+                self._report_post_failures(self._dispatch_post(items), "按键抬起转发")
                 self._debug_log(vk, scan, ext, items, True)
             return swallow
 
@@ -1021,6 +1112,8 @@ class SyncEngine:
         failed = self._dispatch_post(items)
         if ground_slot is not None:
             self._after_ground_forward(ground_idx, ground_slot, failed)
+        else:
+            self._report_post_failures(failed, "按键转发")
         self._emit_status(vk, scan, ext, dests)
         self._debug_log(vk, scan, ext, items, False)
         return swallow
@@ -1076,7 +1169,7 @@ class SyncEngine:
                 if sent_any:
                     names.append(vk_display_name(key_vk, scan, ext))
         if items:
-            self._dispatch_post(items)
+            self._report_post_failures(self._dispatch_post(items), "补发按住键")
         return names
 
     def _debug_log(self, vk, scan, ext, items, is_up):
@@ -1095,13 +1188,27 @@ class SyncEngine:
         self.events.put(("status", "最近同步：%s → %d 个窗口" % (name, len(dests))))
 
     def _dispatch_post(self, items):
-        """批量投递按键消息，返回发送失败的窗口句柄列表（调用方可不处理返回值）。"""
+        """批量投递按键消息，返回发送失败的窗口句柄列表（调用方须交给 _report_post_failures）。"""
         failed = []
         for h, vk, s, e, sy, up in items:
             if user32.IsWindow(h):
                 if not post_key_message(h, vk, s, e, sy, up):
                     failed.append(h)
         return failed
+
+    def _report_post_failures(self, failed, context):
+        """发送失败的统一出口：累计计数 + 节流日志（同一 context 5 秒内只记一条）。"""
+        if not failed:
+            return
+        with self.lock:
+            self._post_fail_count += len(failed)
+            now = time.time()
+            if now - self._post_fail_last.get(context, 0.0) < 5.0:
+                return
+            self._post_fail_last[context] = now
+            total = self._post_fail_count
+        pids = "、".join(str(window_pid(h)) for h in failed)
+        self.log("%s：向窗口 PID %s 发送按键失败（累计 %d 次，5 秒内同类不再重复）" % (context, pids, total))
 
     def _release_target(self, hwnd, reason):
         self._release_side_buttons(hwnd, reason)
@@ -1110,7 +1217,7 @@ class SyncEngine:
         if not keys:
             return
         items = [(hwnd, vk, s, e, sy, True) for vk, (s, e, sy) in keys.items()]
-        self._dispatch_post(items)
+        self._report_post_failures(self._dispatch_post(items), "释放残留按键")
         if reason:
             self.log("%s：已释放窗口 PID %d 的 %d 个残留按键" % (reason, window_pid(hwnd), len(items)))
 
@@ -1128,7 +1235,7 @@ class SyncEngine:
                 items.append((h, vk, s, e, sy, True))
         if items:
             self.log("%s：已释放 %d 个未抬起的按键" % (reason, len(items)))
-            self._dispatch_post(items)
+            self._report_post_failures(self._dispatch_post(items), "批量释放按键")
 
     # ---------- 鼠标侧键钩子（按键 4 / 5） ----------
     def _start_mouse_hook(self):
@@ -1148,6 +1255,13 @@ class SyncEngine:
                 if tid:
                     user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
                 th.join(0.1)
+        if th is not None and th.is_alive():
+            # 线程仍在跑：保留线程/钩子引用，不摘句柄也不重复安装；下一次停止再试，
+            # 避免“旧回调还活着、新回调已装上”导致侧键被转发两次。
+            self._hook_leak = True
+            diag_log("鼠标钩子线程未在超时内退出（tid=%s），保留引用稍后重试" % tid)
+            self.log("鼠标钩子线程未按时退出，已保留稍后重试")
+            return
         self._mouse_thread = None
         self._mouse_tid = None
 
@@ -1290,6 +1404,7 @@ class SyncEngine:
             if self._last_fg is not None:
                 release_cursor_clip()  # 焦点切换时顺手清掉可能残留的鼠标裁剪
             self._last_fg = fg
+            self._fg_changed_at = time.perf_counter()  # 供看门狗避开切窗口瞬间的误判
             self._fg_rbutton_down = False
             with self.lock:
                 self._raw_events.clear()
@@ -1308,7 +1423,9 @@ class SyncEngine:
             release_cursor_clip()  # 离开游戏/停止同步时顺手释放可能残留的鼠标限制
         self._was_active = active
         if not active:
-            if self._clients:
+            with self._clients_lock:
+                has_clients = bool(self._clients)
+            if has_clients:
                 self._restore_all_clients()
             self._fg_rbutton_down = False
             return
@@ -1323,7 +1440,9 @@ class SyncEngine:
                 desired[h] = "feed"
 
         # 移除不再需要的客户端（被取消勾选、关闭或变成前台）
-        for h in list(self._clients.keys()):
+        with self._clients_lock:
+            client_hwnds = list(self._clients.keys())
+        for h in client_hwnds:
             if h not in desired:
                 self._remove_client(h)
                 self._inject_delay_until.pop(h, None)
@@ -1334,8 +1453,9 @@ class SyncEngine:
         # 注入缺少的后台客户端（失败后退避 2 秒重试）
         now = time.perf_counter()
         for h in desired:
-            if h in self._clients:
-                continue
+            with self._clients_lock:
+                if h in self._clients:
+                    continue
             if self._inject_fail_until.get(h, 0.0) > now:
                 continue
             due = self._inject_delay_until.get(h)
@@ -1346,11 +1466,25 @@ class SyncEngine:
                 continue
             if now < due:
                 continue
+            if now < self._dinput_retry_at:
+                continue  # F21：vtable 发现失败后全局退避，避免每个目标窗口各刷一条失败
             try:
                 vt = discover_dinput_vtables()
-                c = InjectedClient(h, window_pid(h), vt)
-                self._clients[h] = c
+            except Exception as e:
+                self._note_dinput_failure(e, now)
+                continue
+            self._note_dinput_ok()
+            try:
+                pid = window_pid(h)
+                if self._leftover_skip(pid, vt, now):
+                    continue
+                c = InjectedClient(h, pid, vt)
+                with self._clients_lock:
+                    self._clients[h] = c
                 c.set_role("feed")
+                # 预热：刚注入时游戏多半还没恢复鼠标轮询（真机实测 calls 从 0 起跳要几百毫秒），
+                # 先喂一条零位移事件把它叫醒，避免切窗口后按下右键的头几帧被丢掉。
+                c.queue.append((0, 0, None, None))
                 self._inject_fail_until.pop(h, None)
                 self._inject_delay_until.pop(h, None)
                 patch_txt = "，".join("%s %d 项" % it for it in getattr(c, "iat_summary", [])) or "无"
@@ -1363,7 +1497,9 @@ class SyncEngine:
                 self.log("鼠标视角同步注入失败（窗口 PID %d）：%s" % (window_pid(h), e))
 
         # 校准接管期间仍同步主号鼠标视角/滚轮与鼠标侧键（与方向键闭环同时工作，先实测是否冲突）
-        for c in self._clients.values():
+        with self._clients_lock:
+            clients = list(self._clients.values())
+        for c in clients:
             if c.hwnd not in held:
                 continue
             # 被隔离窗口：不喂鼠标事件；若之前发过右键按下则先补抬起，清掉待发队列避免恢复后补发旧位移
@@ -1372,14 +1508,23 @@ class SyncEngine:
             c.queue.clear()
             c.pending_dx = 0
             c.pending_dy = 0
-        feeds = [c for c in self._clients.values()
+        feeds = [c for c in clients
                  if c.role == "feed" and c.hwnd not in held]
+        with self.lock:
+            self._diag["feed_pids"] = [int(c.pid) for c in feeds]
+            self._diag["feed_at"] = time.time()
+        # 先补“按下”：按住右键切前台时不会再有按下事件，不补的话游戏端不认镜头拖拽
+        if feeds:
+            self._sync_rbutton_state(feeds, down_only=True)
         if raws:
             if feeds:
                 self._consume_raw(raws, feeds)
             else:
                 # 没有可接收事件的后台窗口时清掉旧的右键按住状态
                 self._fg_rbutton_down = False
+        # 再补“抬起”：漏采抬起时清掉卡住的按下态，避免后台卡在拖动镜头
+        if feeds:
+            self._sync_rbutton_state(feeds)
         # 把队列中的事件按游戏轮询节奏喂给后台
         for c in feeds:
             self._feed_client(c)
@@ -1394,36 +1539,67 @@ class SyncEngine:
                 c.queue.append((4, c.pending_dy & 0xFFFFFFFF, None, None))
                 c.pending_dy = 0
 
+    def _apply_rbutton_state(self, down, feeds):
+        """统一处理右键按下/抬起：改门控标志 + 向后台上报对应事件（幂等，重复调用不重复发）。
+        镜头位移要靠 `_fg_rbutton_down` 放行，但游戏端也必须真收到按下事件才会转镜头，
+        所以校准补状态时同样要把事件补出去。"""
+        down = bool(down)
+        if down == self._fg_rbutton_down:
+            return
+        self._fg_rbutton_down = down
+        if down:
+            for c in feeds:
+                c.queue.append((13, 0x80, "rbuttondown", None))
+                c.rbutton_sent = True
+            return
+        self._flush_pending_axes(feeds)
+        for c in feeds:
+            c.queue.append((13, 0x00, None, "rbuttonup"))
+            c.rbutton_sent = False
+
     def _consume_raw(self, raws, feeds):
         """把外部 Raw Input 捕获到的鼠标事件转换为后台要喂的 DirectInput 事件。"""
+        self._bump_diag(raw=len(raws))
         for us_flags, dx, dy, wheel, bflags in raws:
             # 右键按下
             if bflags & 0x0004:
-                if not self._fg_rbutton_down:
-                    self._fg_rbutton_down = True
-                    for c in feeds:
-                        c.queue.append((13, 0x80, "rbuttondown", None))
-                        c.rbutton_sent = True
+                self._apply_rbutton_state(True, feeds)
             # 相对位移（仅右键按住时用于转镜头）
             if self._fg_rbutton_down and (dx or dy) and not (us_flags & 0x01):
                 for c in feeds:
                     c.pending_dx += dx
                     c.pending_dy += dy
+                self._bump_diag(motion=1)
             # 滚轮
             if (bflags & 0x0400) and wheel:
                 for c in feeds:
                     c.queue.append((8, wheel & 0xFFFFFFFF, "wheel", None))
             # 右键抬起：先把还没发出的位移放进队列，再发抬起事件
             if bflags & 0x0008:
-                if self._fg_rbutton_down:
-                    self._fg_rbutton_down = False
-                    self._flush_pending_axes(feeds)
-                    for c in feeds:
-                        c.queue.append((13, 0x00, None, "rbuttonup"))
-                        c.rbutton_sent = False
+                self._apply_rbutton_state(False, feeds)
+
+    def _leftover_skip(self, pid, vt, now):
+        """注入前只读自检（F24）：目标进程 vtable 被私有内存占用说明上一位进程被强杀、补丁没归还，
+        此时注入必然失败且该进程鼠标事件已被清空，只能让用户重启游戏客户端。命中后按 PID 冷却 60 秒，
+        同一次运行里每个 PID 只提示一次。"""
+        if self._leftover_until.get(pid, 0.0) > now:
+            return True
+        try:
+            state, detail = probe_target_vtable(pid, vt)
+        except Exception:
+            return False
+        if state != "leftover":
+            return False
+        self._leftover_until[pid] = now + 60.0
+        if pid not in self._leftover_warned:
+            self._leftover_warned.add(pid)
+            self.log("鼠标视角同步：PID %d 上次未正常退出，残留的鼠标 hook 还在拦截该客户端"
+                     "（%s），本次已跳过；请关闭并重开这个游戏客户端" % (pid, detail or "vtable 异常"))
+        return True
 
     def _remove_client(self, hwnd, release_msg=True):
-        c = self._clients.pop(hwnd, None)
+        with self._clients_lock:
+            c = self._clients.pop(hwnd, None)
         if c is None:
             return
         if release_msg and c.rbutton_sent:
@@ -1436,7 +1612,9 @@ class SyncEngine:
             self.log("原生鼠标同步：已恢复窗口 PID %d 的 DirectInput" % c.pid)
 
     def _restore_all_clients(self):
-        for h in list(self._clients.keys()):
+        with self._clients_lock:
+            client_hwnds = list(self._clients.keys())
+        for h in client_hwnds:
             self._remove_client(h, release_msg=True)
         self._fg_rbutton_down = False
         self._inject_fail_until.clear()
@@ -1466,7 +1644,8 @@ class SyncEngine:
                 bool(self._raw_thread and self._raw_thread.is_alive())))
             lines.append("目标窗口: %s" % ("; ".join(describe_hwnd(h) for h in targets) if targets else "无"))
             try:
-                clients = list(self._clients.items())
+                with self._clients_lock:
+                    clients = list(self._clients.items())
             except Exception:
                 clients = []
             if clients:
@@ -1564,6 +1743,10 @@ class SyncEngine:
                 if not self.enabled or rbutton_down or raw_rbutton or lbutton_down:
                     # 右键拖动镜头时 Raw 位移累积但光标会被游戏固定。
                     # 自动传送隔离期间也要保持检测：若目标窗口 UI 仍导致光标被锁，可由看门狗兜底恢复。
+                    samples.clear()
+                    jitter_episode = False
+                elif now - getattr(self, "_fg_changed_at", 0.0) < 1.2:
+                    # 切窗口瞬间光标会被系统/游戏短暂夹紧，Raw 位移与光标位移不匹配，属正常过渡
                     samples.clear()
                     jitter_episode = False
                 elif len(samples) >= 8:
@@ -1733,6 +1916,7 @@ class SyncEngine:
                         bdata = struct.unpack_from("<h", raw, 30)[0]
                         dx, dy = struct.unpack_from("<ii", raw, 36)
                         if self._running:
+                            dropped = 0
                             with self.lock:
                                 if bflags & 0x0004:
                                     self._raw_rbutton_down = True
@@ -1741,12 +1925,39 @@ class SyncEngine:
                                 self._raw_move_px += abs(dx) + abs(dy)
                                 self._raw_dx += dx
                                 self._raw_dy += dy
-                                if len(self._raw_events) < 4000:
-                                    self._raw_events.append((us_flags, dx, dy, bdata, bflags))
+                                if not self._enqueue_raw_event(us_flags, dx, dy, bdata, bflags):
+                                    dropped = self._diag["raw_dropped"]
+                            if dropped:
+                                self._maybe_log_raw_drop(dropped)
             except Exception:
                 pass
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _enqueue_raw_event(self, us_flags, dx, dy, bdata, bflags):
+        """把一条 Raw 鼠标事件放进队列；满则丢弃最新事件并计数（调用方需持 self.lock）。
+
+        F19 只统计丢弃量，不改变“满时丢最新”的既有语义。
+        """
+        if len(self._raw_events) < RAW_QUEUE_LIMIT:
+            self._raw_events.append((us_flags, dx, dy, bdata, bflags))
+            return True
+        self._diag["raw_dropped"] = int(self._diag.get("raw_dropped", 0)) + 1
+        return False
+
+    def _maybe_log_raw_drop(self, dropped):
+        """Raw 队列满丢弃事件时节流提示（F19 诊断，不改变队列语义）。
+
+        只有首个丢弃与之后每 5 秒各提示一次，避免高负载时刷日志。
+        """
+        now = time.perf_counter()
+        with self.lock:
+            if now - self._raw_drop_log_at < 5.0:
+                return
+            self._raw_drop_log_at = now
+        self.log("鼠标事件队列已满（上限 %d 条），已累计丢弃 %d 条输入；"
+                 "若视角或镜头异常，请记录这个数字（同步线程可能被阻塞）"
+                 % (RAW_QUEUE_LIMIT, dropped))
 
     def _feed_client(self, c):
         if not user32.IsWindow(c.hwnd):
@@ -1755,9 +1966,12 @@ class SyncEngine:
         if c.inflight is not None:
             v = c.read_valid()
             if v is None or v != 0:
+                self._report_inflight_stuck(c)
                 return
             item = c.inflight
             c.inflight = None
+            c._stuck_logged = False
+            c.inflight_at = 0.0
             if item[3] == "rbuttonup":
                 self._post_rbutton_msg(c.hwnd, up=True)
         if c.queue:
@@ -1796,6 +2010,168 @@ class SyncEngine:
             c.pending_dy = 0
             return
         c.inflight = item
+        c.inflight_at = time.perf_counter()
+        self._bump_diag(fed=1)
+
+    def _report_inflight_stuck(self, c):
+        """后台窗口长时间不来取事件时留一条诊断：calls 不涨说明它根本没轮询鼠标，
+        多半是切前台后游戏还没被“唤醒”。"""
+        if getattr(c, "_stuck_logged", False):
+            return
+        at = getattr(c, "inflight_at", 0.0) or 0.0
+        if not at or time.perf_counter() - at < 0.8:
+            return
+        c._stuck_logged = True
+        calls = None
+        try:
+            hdr = c.read_header()
+            if hdr:
+                calls = struct.unpack_from("<Q", hdr, D_CALLS)[0]
+        except Exception:
+            pass
+        self.log("鼠标同步：后台窗口 PID %d 迟迟不读取鼠标事件（已等待 %.1f 秒，calls=%s），"
+                 "游戏可能还没恢复鼠标轮询" % (
+                     c.pid, time.perf_counter() - at, "未知" if calls is None else calls))
+
+    def _sync_rbutton_state(self, feeds, down_only=False):
+        """用物理右键状态校准门控（Raw Input 状态优先，回落 GetAsyncKeyState）。
+        `down_only=True` 只补“按住”这一侧（用在消费事件之前），否则只补“松开”（用在之后），
+        避免打乱同一批事件里的先后顺序。"""
+        down = bool(getattr(self, "_raw_rbutton_down", False))
+        if not down:
+            try:
+                down = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
+            except Exception:
+                return  # 读不到时保留原值，不清门控
+        if down_only and not down:
+            return
+        if not down_only and down:
+            return
+        self._apply_rbutton_state(down, feeds)
+
+    def _bump_diag(self, raw=0, fed=0, motion=0):
+        if not raw and not fed and not motion:
+            return
+        with self.lock:
+            if raw:
+                self._diag["raw_events"] += raw
+            if fed:
+                self._diag["fed_events"] += fed
+            if motion:
+                self._diag["motion_events"] += motion
+
+    def _client_diag(self):
+        """每个注入客户端的收发计数：calls 涨说明游戏在轮询，feed 涨说明事件被吃掉了。"""
+        out = []
+        try:
+            with self._clients_lock:
+                clients = list(self._clients.values())
+        except Exception:
+            return out
+        for c in clients:
+            item = {
+                "pid": int(getattr(c, "pid", 0) or 0),
+                "role": str(getattr(c, "role", "") or ""),
+                "queue": len(getattr(c, "queue", ()) or ()),
+                "inflight": getattr(c, "inflight", None) is not None,
+                "pending_dx": int(getattr(c, "pending_dx", 0) or 0),
+                "pending_dy": int(getattr(c, "pending_dy", 0) or 0),
+                "rbutton_sent": bool(getattr(c, "rbutton_sent", False)),
+            }
+            try:
+                hdr = c.read_header()
+                if hdr:
+                    item["calls"] = struct.unpack_from("<Q", hdr, D_CALLS)[0]
+                    item["feed"] = struct.unpack_from("<Q", hdr, D_FEED)[0]
+                    item["valid"] = struct.unpack_from("<I", hdr, D_VALID)[0]
+            except Exception:
+                pass
+            out.append(item)
+        return out
+
+    def mouse_diag(self):
+        """鼠标同步诊断快照：判断“没抓到 / 没喂 / 喂了但游戏不吃”。"""
+        with self.lock:
+            diag = {
+                "raw_events": int(self._diag["raw_events"]),
+                "motion_events": int(self._diag.get("motion_events", 0)),
+                "fed_events": int(self._diag["fed_events"]),
+                "feed_pids": list(self._diag["feed_pids"]),
+                "feed_at": float(self._diag["feed_at"]),
+                "rbutton_down": bool(self._fg_rbutton_down),
+                "raw_rbutton_down": bool(getattr(self, "_raw_rbutton_down", False)),
+                "raw_dropped": int(self._diag.get("raw_dropped", 0)),
+                "raw_queue": len(getattr(self, "_raw_events", ()) or ()),
+            }
+        diag["clients"] = self._client_diag()
+        return diag
+
+    # ---------- F21：DirectInput vtable 发现状态（只读诊断，不参与同步判断） ----------
+    def _note_dinput_failure(self, err, now):
+        """记录一次 vtable 发现失败：全局退避 + 状态聚合，避免按窗口刷屏。"""
+        msg = str(err) or err.__class__.__name__
+        with self.lock:
+            self._dinput_fails += 1
+            self._dinput_last_error = msg
+            self._dinput_retry_at = now + self._dinput_retry_delay
+            fails = self._dinput_fails
+            self._dinput_state = ("unavailable" if fails >= self._dinput_unavailable_after
+                                  else "error")
+        if fails == 1:
+            self.log("原生鼠标同步初始化失败：%s（%d 秒后重试，其他功能不受影响）"
+                     % (msg, int(self._dinput_retry_delay)))
+        elif fails == self._dinput_unavailable_after:
+            self.log("原生鼠标同步暂不可用：当前系统无法创建 DirectInput 鼠标设备（%s）。"
+                     "键鼠同步、自动校准 / 传送 / 邀请照常可用；程序每 %d 秒重试一次。"
+                     % (msg, int(self._dinput_retry_delay)))
+
+    def _note_dinput_ok(self):
+        """vtable 发现成功：状态回到 ok，之前失败过则提示恢复一次。"""
+        with self.lock:
+            fails = self._dinput_fails
+            self._dinput_fails = 0
+            self._dinput_last_error = ""
+            self._dinput_retry_at = 0.0
+            self._dinput_state = "ok"
+        if fails:
+            self.log("原生鼠标同步已恢复（DirectInput 鼠标设备可创建）")
+
+    def native_mouse_diag(self):
+        """DirectInput vtable 发现状态快照；供 `/api/status` 与真机 4.10 判读。"""
+        with self.lock:
+            return {
+                "state": self._dinput_state,
+                "fails": int(self._dinput_fails),
+                "last_error": self._dinput_last_error,
+                "retry_in": round(max(0.0, self._dinput_retry_at - time.perf_counter()), 1),
+            }
+
+    def _note_hook_elapsed(self, elapsed):
+        """累计一次键盘 LL 回调耗时（F20 只读诊断，不参与任何同步判断）。"""
+        with self.lock:
+            st = self._hook_timing
+            st["calls"] += 1
+            st["total"] += elapsed
+            if elapsed > st["max"]:
+                st["max"] = elapsed
+            if elapsed > 0.005:
+                st["over_5ms"] += 1
+            if elapsed > 0.020:
+                st["over_20ms"] += 1
+
+    def hook_timing(self):
+        """键盘 LL 回调耗时快照（毫秒）；供 /api/status 与真机 4.9 采样读取。"""
+        with self.lock:
+            st = dict(self._hook_timing)
+        calls = int(st.get("calls", 0))
+        total = float(st.get("total", 0.0))
+        return {
+            "calls": calls,
+            "avg_ms": round(total * 1000.0 / calls, 3) if calls else 0.0,
+            "max_ms": round(float(st.get("max", 0.0)) * 1000.0, 3),
+            "over_5ms": int(st.get("over_5ms", 0)),
+            "over_20ms": int(st.get("over_20ms", 0)),
+        }
 
     def _post_rbutton_msg(self, hwnd, up):
         rc = wintypes.RECT()
@@ -2554,6 +2930,11 @@ class AutoTeleporter:
             self._set_status("自动传送暂停：控制角色 %s 正在传送/读图中…" % controller_name)
             self._telemetry.set_phase("waiting", "controller is teleporting")
             return
+        if controller_snap.get("dead") is None or controller_snap.get("in_combat") is None:
+            self._mismatch.clear()
+            self._set_status("自动传送暂停：无法读取控制角色 %s 的生死/战斗状态（安全停止，不自动传送）" % controller_name)
+            self._telemetry.set_phase("waiting", "controller hp state unknown")
+            return
         if controller_snap.get("dead"):
             self._mismatch.clear()
             self._set_status("自动传送暂停：控制角色 %s 已死亡，等待复活…" % controller_name)
@@ -2620,6 +3001,9 @@ class AutoTeleporter:
                 continue
             if target_tp:
                 busy_reason = "自动传送暂停：传送角色 %s 正在传送/读图中，稍后自动接管" % nm
+                continue
+            if ts.get("dead") is None or ts.get("in_combat") is None:
+                busy_reason = "自动传送暂停：无法读取传送角色 %s 的生死/战斗状态（安全停止）" % nm
                 continue
             if ts.get("dead"):
                 busy_reason = "自动传送暂停：传送角色 %s 已死亡，等待复活" % nm
@@ -3178,7 +3562,8 @@ class AutoTeleporter:
             if not hwnd:
                 continue
             snap = self._snapshot(hwnd)
-            if snap and snap.get("ok") and (snap.get("in_combat") or snap.get("dead")):
+            # 只在确证战斗中/死亡时中止；HP 读不到（unknown）不当作已脱战，也不当作中止，交给后续守卫处理
+            if snap and snap.get("ok") and (snap.get("in_combat") is True or snap.get("dead") is True):
                 return True
         return False
 
@@ -3675,6 +4060,8 @@ class AutoInviteAccepter:
             return "%s 状态无法读取（安全不按）" % label
         if not snap.get("loaded"):
             return "%s 正在读图/地图未就绪" % label
+        if snap.get("dead") is None or snap.get("in_combat") is None:
+            return "%s 生死/战斗状态无法读取（安全不按）" % label
         if snap.get("dead"):
             return "%s 已死亡" % label
         if snap.get("in_combat"):

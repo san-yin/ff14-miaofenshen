@@ -278,6 +278,10 @@ def _compile_sig(sig):
     return re.compile(b"".join(parts), re.S)
 
 
+class MemoryReadError(OSError):
+    """只读内存读取失败（目标进程退出、权限不足、读取不完整）。消息可直接展示给用户。"""
+
+
 class FF14Memory:
     """单个 FF14 进程的只读内存视图：解析静态地址并读取角色坐标/镜头/地图。"""
 
@@ -329,8 +333,11 @@ class FF14Memory:
         n = ctypes.c_size_t(0)
         if not kernel32.ReadProcessMemory(self.handle, ctypes.c_void_p(addr), buf, size,
                                           ctypes.byref(n)):
-            raise OSError("ReadProcessMemory 0x%X 失败（错误码 %d）"
-                          % (addr, ctypes.get_last_error()))
+            raise MemoryReadError("读取 0x%X（%d 字节）失败（错误码 %d），目标进程可能已退出或缺少权限"
+                                  % (addr, size, ctypes.get_last_error()))
+        if n.value != size:
+            raise MemoryReadError("读取 0x%X 只返回 %d/%d 字节（目标进程可能正在退出）"
+                                  % (addr, n.value, size))
         return buf.raw[:n.value]
 
     def u32(self, addr):
@@ -856,6 +863,17 @@ class FF14Memory:
 
     # ---------- 快照 ----------
     def snapshot(self):
+        """读取一次角色快照，返回 dict。接口契约（F22）：
+
+        - 核心状态（加载状态 / 地图 / 角色指针 / 坐标 / 朝向 / entity）读失败时抛
+          `MemoryReadError`（`OSError` 子类）。调用方据此回收连接并进入退避重试，
+          不得沿用上一次的值继续动作；短读（ReadProcessMemory 只返回部分字节）同样按失败处理，
+          不会冒 `struct.error`。
+        - 可选字段（名字 / HP / 最大 HP / 战斗标志 / 镜头朝向）读失败按 unknown 返回
+          （`None` / `camera=False`），不用 0 或默认值伪装合法数据。
+        - `ok=False` 只表示“读到了但语义不可用”（角色列表为空、坐标非有限值），不表示读取异常。
+        - 首次调用会触发 `prepare()`，特征码不唯一等版本问题仍抛 `RuntimeError`（不属于读取异常）。
+        """
         if not self._ready:
             self.prepare()
         load_state = self.u32(self.game_main + OFF_GAME_MAIN_LOAD_STATE)
@@ -873,16 +891,17 @@ class FF14Memory:
             name = raw_name.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
         except Exception:
             name = ""
-        hp = max_hp = 0
-        in_combat = False
+        # HP / 战斗 / 镜头一律 fail-closed：读失败返回 None（unknown），下游据此停止动作，不用 0 伪装合法值
+        hp = max_hp = None
+        in_combat = None
         try:
             hp = self.u32(char_ptr + OFF_CHARACTER_HP)
             max_hp = self.u32(char_ptr + OFF_CHARACTER_MAX_HP)
             in_combat = bool(self.read(char_ptr + OFF_CHARACTER_DATA_FLAGS, 1)[0] & 0x02)
         except OSError:
-            hp = max_hp = 0
-            in_combat = False
-        dir_h = 0.0
+            hp = max_hp = None
+            in_combat = None
+        dir_h = None
         cam = 0
         try:
             cam = self.ptr(self.control)
@@ -890,7 +909,10 @@ class FF14Memory:
                 dir_h = self.f32(cam + OFF_CAMERA_DIR_H)
         except OSError:
             cam = 0
-        if not all(math.isfinite(v) and abs(v) < 50000 for v in pos) or not math.isfinite(dir_h):
+        if dir_h is None or not math.isfinite(dir_h):
+            dir_h = None
+            cam = 0  # 镜头朝向不可用：与拿不到镜头指针同等处理（camera=False）
+        if not all(math.isfinite(v) and abs(v) < 50000 for v in pos):
             return {"ok": False, "reason": "坐标数据异常"}
         return {
             "ok": True,
@@ -900,7 +922,7 @@ class FF14Memory:
             "name": name,
             "hp": hp,
             "max_hp": max_hp,
-            "dead": bool(max_hp > 0 and hp == 0),
+            "dead": None if (hp is None or max_hp is None) else bool(max_hp > 0 and hp == 0),
             "in_combat": in_combat,
             "teleporting": self.teleport_active(),
             "dir_h": dir_h,
