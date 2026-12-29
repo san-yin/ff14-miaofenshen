@@ -3,7 +3,7 @@ keysync_config.json
 keysync_config.json.tmp
 keysync.log
 keysync_diag.log
-# 只读 AI 维护接口的运行时信息（含本机令牌，绝不提交）
+# 本机 AI 维护接口的运行时信息（含本机令牌，绝不提交；审计日志 keysync_api_audit.log 由 *.log 覆盖）
 keysync_api.json
 keysync_api.json.tmp
 *.log

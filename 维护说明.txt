@@ -1,4 +1,4 @@
-狒狒猫分身（FF14 双开按键与鼠标同步工具）维护说明
+﻿狒狒猫分身（FF14 双开按键与鼠标同步工具）维护说明
 ============================================================
 
 【先看这里：文档地图】（最后核对：2026-12-28，对应 v2.8.0）
@@ -8,13 +8,16 @@
 - UI 设计与样式规范（改界面前必读）：docs/UI设计规范.md
 - AI 协作规则与维护导航（AI 先读这里，按任务查表）：AGENTS.md
 - 发布报告（v2.8.0 功能、安全边界、工程与验证细节）：docs/release-v2.8.0-report.md
-- AI 维护接口（v2.8.0 新增，--api 只读）：docs/AI维护接口.md
+- AI 维护接口（v2.8.0 新增，--api 只读；--api-test 额外开测试控制）：docs/AI维护接口.md
+- 代码审查清单（提交/合并/发版前逐项对照）：docs/代码审查清单.md
+- 真机验证清单（v2.8.0 评审 4.1~4.13，标注阻塞项）：docs/真机验证清单.md
+- 审查待办 v2.8（F01~F24，可勾选）：docs/审查待办_v2.8.md
 本文件原「版本历史」与「九、UI 设计与样式规范」正文已迁出，对应位置只留指针，避免同一份内容两处维护。
 
 一、基本信息
 ------------------------------------------------------------
 程序名称：狒狒猫分身
-当前版本：v2.8.0
+当前版本：v2.8.1（2026-12-29，未发布；相对 v2.8.0 为审查修复批次）
 作者署名：三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐
 开源协议：MIT License（见同目录 LICENSE 文件，代码内 SPDX 标识：MIT）
 运行平台：Windows 10 / 11 x64
@@ -28,7 +31,8 @@ ffxiv_keysync.py     启动入口与兼容层（v2.7.0 起源码拆分为 keysyn
 keysync/             核心包：common（Win32/平台基础、缩放状态、日志轮转）/ config（配置与传送解析）/
                      inject（DirectInput hook 与 IAT）/ memory（只读内存）/ engine（同步引擎、自动校准、自动传送、自动同意邀请）/
                      ui（theme 主题、widgets 组件、dialogs 弹窗、app 主窗口与 main）
-keysync/api.py       本机只读 AI 维护接口（仅 --api 启动；127.0.0.1 随机端口 + 令牌；只 GET 状态/事件/传送遥测）
+keysync/api.py       本机 AI 维护接口（仅 --api 启动；127.0.0.1 随机端口 + 令牌；默认只 GET 状态/事件/传送遥测；
+                     --api-test 另开 POST /api/v1/test/{sync,side} 测试开关并写 keysync_api_audit.log）
 keysync/telemetry.py 自动传送只读遥测记录（阶段/尝试/语义动作；不改游戏状态；UI 选中态未接入时明确 unknown）
 tools/ai_teleport_probe.py 只读轮询脚本（GET /api/v1/teleport；不输出令牌、不发送输入）
 tests/               pytest 自动化用例（配置、传送解析、邀请解析/自动同意、看门狗判定、sanitize、日志轮转、缩放状态）；pytest.ini 为其配置
@@ -46,15 +50,17 @@ icon-final/          图标资源目录：ff14_keysync.ico 为打包与运行时
 鼠标卡死检测.py      独立鼠标异常检测程序（复现“鼠标钉死/抖动”时运行，抓取现场到日志）
 启动.cmd             启动器（优先启动同目录的 狒狒猫分身.exe，不存在时回退到 pythonw 启动源码）
 LICENSE              开源协议（MIT）
+使用说明.txt          玩家包内的精简使用说明（免费开源声明 + 风险提示 + 快速上手 + 默认键 + 常见问题；随玩家包分发）
 维护说明.txt          本文件（维护入口：原理、构建、验收、FAQ；版本历史与 UI 规范已分别独立）
 docs/版本历史.md      完整版本档案（v1.0.0 → v2.8.0，最新在上；发布新版本时在顶部追加）
 docs/UI设计规范.md    界面设计系统唯一事实来源：token、共用组件、版面/状态/文案规则与自查清单
-docs/AI维护接口.md    AI 维护接口（v2.8.0 新增）：--api 只读本机 HTTP 的启动/鉴权/接口/安全边界
+docs/AI维护接口.md    AI 维护接口（v2.8.0 新增）：--api 只读本机 HTTP 的启动/鉴权/接口/安全边界；--api-test 测试控制端点
 docs/release-v2.8.0-report.md  v2.8.0 更新报告（Release 页链接的完整版）
 AGENTS.md             AI 维护导航：按任务查表、兼容层/配置/UI 硬约束、验证命令、文档与 Wiki 入口
 keysync.log          运行时自动生成的日志（程序同目录，追加写入；超过 1.5MB 时下次启动归档为 keysync.log.1）
 keysync_diag.log     主程序鼠标异常看门狗写入的诊断快照日志（程序同目录，同样按 1.5MB 轮转）
 keysync_api.json     仅 --api 启动时生成：本机接口端口/令牌/pid（含密钥，不提交；正常退出删除，异常残留下次覆盖）
+keysync_api_audit.log 仅 --api-test 时生成：每次测试控制调用一行（时间/来源/动作/结果；>512KB 下次启动轮转为 .1）
 鼠标卡死检测.log      独立检测程序写入的检测日志（程序同目录）
 keysync_config.json  首次自定义同步快捷键后自动保存的配置（程序同目录）
 __pycache__/          Python 运行缓存，可随时删除
@@ -331,7 +337,7 @@ build/ dist/        仅为打包中间产物，可删除（玩家发布目录可
 UI 性能修复、键位弹窗统一高度、自动传送冷却重置与导航稳定性修复）基础上，新增只读本机 AI 维护接口（--api，默认关闭）；
 `wip/v2.7.0-hardening` 冻结在 cc508f4 仅作历史检查点（不再维护，内容已并入 v2.8.0）；新增自动同意邀请两个主开关
 与传送邀请严格模式开关（默认开/宽松，见三-14）、只读接口与 GET /api/v1/teleport 遥测、设置窗口与自动同意邀请等 v2.8.0 改动。
-tests/ pytest 用例 143 项（含自动同意邀请 20 项、只读接口与遥测测试）；README 首屏含使用风险提示，spec 关闭 UPX（签名因无证书未做）。
+tests/ pytest 用例 264 项（含自动同意邀请 20 项、本机接口与遥测/测试控制端点测试、键位录制事件路由 10 项、残留注入自检 8 项、内存 HP/镜头 unknown 契约 11 项、Raw 丢帧与回调耗时诊断 13 项、事件 schema 与钩子失败回滚 6 项、退出清理 9 项）；README 首屏含使用风险提示，spec 关闭 UPX（签名因无证书未做）。
 
 版本历史
 ------------------------------------------------------------
@@ -550,9 +556,10 @@ tests/ pytest 用例 143 项（含自动同意邀请 20 项、只读接口与遥
    依次查找 sys._MEIPASS\icon-final\ff14_keysync.ico 与程序同目录 icon-final\ff14_keysync.ico，
    find_logo_path() 按当前界面缩放就近选择 48/40/36/32/64.png，找不到时静默忽略。
    v2.7.0 起 spec 设置 upx=False 且命令加 --noupx（UPX 压缩易被安全软件误报）；exe 代码签名尚未做（无证书）。
-3. 玩家分发：将 dist\狒狒猫分身.exe 复制到项目根目录即可；build/、dist/ 属于中间产物，可删除；
-   运行目录至少保留 exe 与 LICENSE。源码/维护包则需带全 README.md、维护说明.txt、AGENTS.md、docs/、LICENSE、
-   keysync/、tests/、pytest.ini、狒狒猫分身.spec 与源码资源（不要把 keysync_config.json、日志、build/dist/__pycache__ 打进公开包）。
+3. 玩家分发：玩家包（win64 zip）只放 4 个文件——狒狒猫分身.exe、启动.cmd、使用说明.txt、LICENSE；
+   维护说明.txt 不进玩家包，只在源码/维护包。根目录 exe 与 dist\ exe 保持一致；build/、dist/ 属于中间产物，可删除。
+   源码/维护包需带全 README.md、维护说明.txt、AGENTS.md、docs/、LICENSE、keysync/、tests/、pytest.ini、狒狒猫分身.spec
+   与源码资源（不要把 keysync_config.json、keysync_api.json、日志、build/dist/__pycache__ 打进公开包）。
 4. 修改源码后必须重新打包，并按第七节 + docs/UI设计规范.md 9.9 自检；发布时在 docs/版本历史.md 顶部追加条目，
    同步更新 README.md / 维护说明.txt 的当前版本；若界面规范有变化，同步 docs/UI设计规范.md。
    对外发布（Releases 页面/发布说明）必须包含 README 首屏的“使用风险提示”，说明内存读取/注入的账号风险与杀软误报。
@@ -584,7 +591,11 @@ tests/ pytest 用例 143 项（含自动同意邀请 20 项、只读接口与遥
    - 打开/关闭正常；四页签“基础快捷键 / 跟随放行单键 / 移动键 / 场地技能宏”选中为浅蓝底深蓝字+底部指示条，未选中中性；
      全弹窗仅“保存并应用”为实心主按钮，footer 固定；统一高度（切页不改变窗口大小/位置；场地宏页在统一高度内滚动，无 150px 空白、无超出工作区）。
    - 基础页顺序：开始/停止同步、跟随模式、定点留守、跟随宏键、自动过图、传送菜单键；值显示为可读键帽，未设置用中性灰；
-     录制/清除/冲突检测/Esc 取消正常；未绑定行的“清除”必须 disabled（弱化但可读、不响应）；录制中值键帽/录制按钮高亮“请按快捷键…”，
+     清除/冲突检测按原判据验收；**录制与取消在 v2.8.0 已发布版属已知缺陷，暂不能按“正常”验收**：内嵌键位面板收不到
+     captured/cancel 事件（表现为“录不进”），Esc 与鼠标“取消”只解除引擎录制态、界面不刷新，Tab 到“取消”按 Return/空格
+     被激活守卫拦截；**源码已修复**（事件路由到当前活动键位面板；内嵌「取消」改为关闭设置窗口并放弃未保存修改；取消按钮录制中仍可激活），
+     待真机 4.1 验收后按原判据恢复，验收前仍不得按“正常”记录；细节见 docs/审查待办_v2.8.md F01 与 docs/真机验证清单.md 4.1。
+     未绑定行的“清除”必须 disabled（弱化但可读、不响应）；录制中值键帽/录制按钮高亮“请按快捷键…”，
      录制期间 Space/Enter 不会误触焦点按钮或切页；cancel 后恢复；复制跟随宏按钮/成功提示/下一步提示不回归。
    - 跟随放行单键：空格（跳跃）固定放行只读；5 个自定义槽可录制单键或 Ctrl/Alt/Shift 组合键、Delete/Backspace 清空、Esc 取消；空槽清除 disabled。
    - 移动键：4 方向槽位录制单键/清空/冲突检测/恢复默认；不得占用空格单键或与基础键位冲突。
@@ -593,8 +604,12 @@ tests/ pytest 用例 143 项（含自动同意邀请 20 项、只读接口与遥
      复制模板仍为 /micon 技能名 + /ac "技能名" <所选占位符> + /ac "技能名" <1> 三行（<attackN>/<2>~<8> 时第二行替换、保留 <1> 兜底）；
      8 槽超出工作区时正文滚动、footer 始终可见；780 宽下不挤压。
    - 保存/取消/恢复默认（“已恢复默认键位，点击保存并应用后生效”提示）正常；同步运行中保存仍提示“请先停止同步”；
-     保存写 keysync_config.json（含 toggle/follow/park/macro/test/teleport、follow_whitelist、move_keys、auto_resume、
-     ground_macros 等现有字段），按钮文案同步刷新、日志“键位设置已更新/场地技能宏已更新”；旧配置缺字段可加载。
+     **保存失败分支尚未闭环**：磁盘只读/权限不足时运行态已改、界面仍提示“键位已保存并应用”，重启后丢失（docs/审查待办_v2.8.md F05）；
+     修复后应区分“已保存并应用”与“已应用但保存失败”。
+     保存写 keysync_config.json（含 hotkey/follow_hotkey/park_hotkey/follow_macro/teleport_toggle_hotkey/teleport、
+     follow_whitelist、move_keys、auto_resume、ground_macros、auto_accept_party_invite/auto_accept_teleport_invite/
+     auto_accept_teleport_local_only 等现有字段；test_hotkey_* 与 follow_tip_dismissed 已在 v2.8.0 删除，不再写入），
+     按钮文案同步刷新、日志“键位设置已更新/场地技能宏已更新”；旧配置缺字段可加载。
 3. 自动传送设置（TeleportSettingsDialog）
    - 从主界面“自动传送（跨图）→ 设置”打开；开始前确认两条常显（游戏内标签页全部/以地区为单位划分；传送菜单键键帽+已设置/未设置及路径）。
    - 角色绑定：主/小号下拉对称，⇄ 可点击互换并给提示；双向/仅单向用 ●/○ 标记+颜色，不只靠颜色；当前选择与文案一致。
@@ -627,8 +642,30 @@ tests/ pytest 用例 143 项（含自动同意邀请 20 项、只读接口与遥
    - 说明实测范围与证据（截图或实例化尺寸）、哪些未实测；确认业务逻辑/读取/热键/配置字段/保存行为未改；
      运行与日志取证的临时文件不提交，git diff 只含目标代码与文档；文档同步 docs/版本历史.md 与 docs/UI设计规范.md（如涉及）。
 7. v2.7.0 工程化改动验收
-   - 自动化测试：python -m pytest 全部通过（tests/ 共 143 项：配置默认值/sanitize/旧配置迁移、配置容错读取（含 UTF-8 BOM）与告警、
+   - 自动化测试：python -m pytest 全部通过（tests/ 共 264 项：配置默认值/sanitize/旧配置迁移、配置容错读取（含 UTF-8 BOM）与告警、
      住宅与 Telepo 传送解析、看门狗光标判定、按键归一化、日志轮转、原子保存成功/失败回退、缩放状态；
+     test_hotkey_capture_routing.py 覆盖键位录制事件路由（内嵌/独立）、内嵌取消停录制并刷新、取消按钮录制中仍可激活，共 10 项；
+     test_config.py 另覆盖旧传送 profile 迁移唯一实现（profiles 非空仍按绑定名回填、同名不覆盖、无绑定名/无旧数据不迁移、
+     名称清洗与主号回退）与界面层无第二套迁移的静态守卫，共 6 项；
+     test_hook_health.py 覆盖键鼠钩子健康单一事实源（含 `_mouse_hhook` 拼写）、`mouse_hook_failed` 消费与未知事件节流，共 7 项；
+     test_failure_visibility.py 覆盖保存失败必须报错（不得提示已保存）与 PostMessage 失败计数/节流日志，共 8 项；
+     test_hotkey_validation.py 覆盖键位校验单一事实源（配置加载 / 面板草稿 / 引擎 setter 三层同结论），共 13 项；
+     test_thread_safety.py 覆盖日志快照同锁与 `_clients` 锁覆盖（并发写读不抛异常），共 6 项；
+     test_capture_cleanup.py 覆盖录制态进/出对称清理（补抬起残留按键、清 `*_down`、取消幂等），共 4 项；
+     test_vtable_leftover.py 覆盖残留注入自检（vtable 槽位分类 ok/leftover/foreign/unknown、命中后按 PID 冷却且只提示一次、
+     探测异常不阻断注入），共 8 项；
+     test_rbutton_state.py 覆盖右键门控与事件补齐（按下幂等、抬起先冲位移再发 up、按住切前台补按下事件、
+     Raw Input 优先于 GetAsyncKeyState、两侧补位互不干扰、读键态异常保留原值），共 7 项；
+     test_hook_lifecycle.py 覆盖钩子停止超时后保留线程引用（不重复安装）、正常退出时清空引用，共 2 项；
+     test_memory_unknown.py 覆盖 HP/战斗/镜头读失败显式 unknown（不用 0 伪装）与下游 fail-closed
+     （传送/邀请 unknown 安全停止、战斗中止只在确证时触发），共 11 项；
+     test_perf_diag.py 覆盖 Raw 队列丢帧计数与节流提示（软上限 4000、满时丢最新）、键盘 LL 回调耗时统计
+     （calls/avg/max、5ms 与 20ms 分桶、异常仍计时、多线程同锁），共 13 项；
+     test_event_schema.py 覆盖事件生产者—消费者双向比对（AST 抽 engine 与界面自产的 `events.put` 事件名，界面自产仅 api_test，
+     反向守卫不再保留无主白名单）、
+     键鼠钩子安装失败仍上抛失败事件且不留句柄、`_remove_client` 在 restore 抛异常时仍释放侧键并幂等，共 6 项；
+     test_exit_cleanup.py 覆盖退出清理（引擎停止清录制态、关主窗按 api→设置→引擎→销毁顺序各一次、
+     设置关闭抛错仍停引擎、单实例 mutex 幂等关闭与两个启动分支、日志句柄 disable→flush→close 顺序与幂等），共 9 项；
      test_compat.py 锁定 ffxiv_keysync.py 对 鼠标卡死检测.py 的 24 个属性与关键公开 helper 的再导出；
      test_engine_auto_teleport_reset.py 覆盖自动传送关闭/重开与关闭同步时的冷却、异图确认即时清空；
      test_teleport_navigation.py 覆盖落点不符快速失败、10 秒补按一次与超时、确认后切窗不取消、已开始传送不再补按、
@@ -646,7 +683,9 @@ tests/ pytest 用例 143 项（含自动同意邀请 20 项、只读接口与遥
      部队房门牌精确匹配、不同区/号、空地、无部队房条目均不传送；
      test_invite_accept.py 覆盖 SelectYesno 提示文本解析、队伍/传送邀请规则（含严格模式）、自动同意配置默认与容错、
      假内存 party_state/select_yesno_state 读取与 fail-closed、稳定读取后单次确认并验证消失、失败不重按、开关关闭/隔离不按键；
-     test_api.py 覆盖只读接口的运行时信息文件、令牌鉴权、Host 限制、状态/事件、错误路径与事件过滤）；
+     test_api.py 覆盖本机接口的运行时信息文件、令牌鉴权、Host 限制、状态/事件、错误路径与事件过滤，
+     以及 --api-test 测试控制端点（默认 403、开关后调用动作、审计日志、非法 body/未知动作/动作异常，
+     控制动作必须投递给界面线程执行））；
      python -m pyflakes keysync tests 无告警；兼容层导入回归鼠标卡死检测.py 所需的 24 个属性。
    - 模块拆分：keysync/ 下 common/config/inject/memory/engine/ui 可独立 import；ffxiv_keysync.py 兼容导入
      user32/kernel32/psapi/analyze_cursor_samples 等（鼠标卡死检测.py 依赖属性无缺失）；源码 python ffxiv_keysync.py
@@ -661,6 +700,15 @@ tests/ pytest 用例 143 项（含自动同意邀请 20 项、只读接口与遥
    - AI 维护接口（v2.8.0 新增，2026-12-28 随 v2.8.0 发布）：仅 --api 启动后提供本机 127.0.0.1 随机端口只读接口
      （health/status/events）；Bearer/X-Keysync-Token 鉴权、Host 校验、非 GET 一律 405；不带 --api 不监听；
      正常退出清理 keysync_api.json；接口日志/事件带单调序号；源码实测启动、查询、401 与退出清理通过。
+   - 测试用控制端点（v2.8.0 之后新增，本地未发布，APP_VERSION 仍为 v2.8.0）：`--api-test`（隐含 `--api`）才开放
+     `POST /api/v1/test/sync`、`POST /api/v1/test/side`，body 必须是 `{"enabled": true|false}`；动作由界面线程执行
+     （HTTP 线程入队并等待，最多 3 秒），等价人工点按「开始/停止同步」与「同步鼠标侧键」；未带该参数 403；
+     每次调用写程序目录 `keysync_api_audit.log`（时间/来源/动作/结果，>512KB 下次启动轮转为 .1）；
+     `keysync_api.json` 与 `/health` 的 `read_only` 在该模式下为 false，并新增 `test_actions` 列表。
+     不含发送按键、改配置、传送、关进程能力。纯逻辑测试覆盖（含界面线程投递）；
+     2026-12-29 打包 exe 实测：`--api-test` 启动后 `read_only=false`、`test_actions=[side,sync]`，sync/side 开关均反映到
+     `/status`，10 次开关 233 ms，非法 body 返回 400 并记 `rejected`，WM_CLOSE 正常退出并清理 `keysync_api.json`；
+     未在真实游戏窗口下验证（脚本替代人工点按的游戏内效果待真机）。
    - 自动同意邀请（v2.8.0 新增，已实机验收）：自动同意邀请小节（队伍邀请）与自动传送小节（传送邀请/严格模式）
      出现三个默认开启/默认宽松的胶囊开关与状态行；
      本地两个绑定角色组队时，传送邀请按规则自动同意（严格模式下仅队伍只有本地两个角色时同意，其余跳过）并写日志；队伍邀请仅本地另一角色发起时同意，
@@ -749,3 +797,10 @@ keysync/ui/theme.py 与原 AGENTS.md 中提到的《九、UI 设计与样式规�
 3. 修复/需求未上线前不要提前写进版本历史；版本历史里的旧描述是历史快照，不回改。
 4. 本文件与 docs/ 下的规范每轮核对后更新「最后核对」日期；读维护说明时先看文首文档地图。
 5. 文档搬迁/整理与代码改动尽量分开进行，避免大段移动与逻辑改动混在同一 diff；不动 Wiki（由大肥鱼单独归档）。
+
+
+
+
+
+
+

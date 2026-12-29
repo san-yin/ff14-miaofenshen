@@ -1,4 +1,4 @@
-<p align="center">
+﻿<p align="center">
   <img src="icon-final/ff14_keysync_128.png" alt="狒狒猫分身" width="120">
 </p>
 
@@ -7,7 +7,7 @@
 <p align="center">FF14 双开键鼠同步工具 · 前台零注入 · 原生鼠标同步 · 自动校准纠偏 · 跨图自动传送 · 自动同意邀请 · 跟随模式 · 定点留守 · 场地技能宏同步</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v2.8.0-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-v2.8.1-blue" alt="version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey" alt="platform">
 </p>
@@ -46,7 +46,7 @@
 ## 下载与运行
 
 1. 打开本仓库的 **Releases** 页面，下载最新版本压缩包：
-   - `狒狒猫分身-v2.8.0-win64.zip`（推荐，普通玩家使用；GitHub Releases 会自动剥除附件名中的中文，页面实际显示为 `-v2.8.0-win64.zip`，以页面为准）
+   - `狒狒猫分身-v2.8.0-win64.zip`（推荐，普通玩家使用；内含 exe、启动.cmd、使用说明.txt、LICENSE 四件；GitHub Releases 会自动剥除附件名中的中文，页面实际显示为 `-v2.8.0-win64.zip`，以页面为准）
    - `狒狒猫分身-v2.8.0-source.zip`（源码/开发者，包含源码、图标资源、README、维护说明与 docs/；页面实际显示为 `-v2.8.0-source.zip`）
 2. 解压到任意目录，双击 `狒狒猫分身.exe`（或 `启动.cmd`）。
 3. 程序会自动请求管理员权限，请点击“是”。
@@ -185,13 +185,17 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin --nou
   --name "狒狒猫分身" --distpath dist --workpath build --specpath . ffxiv_keysync.py
 ```
 
-### AI 维护接口（v2.8.0 新增·只读）
+### AI 维护接口（v2.8.0 新增·默认只读）
 
 带 `--api` 启动后，程序只在 `127.0.0.1` 的随机端口提供**只读** HTTP 接口（状态/事件流），默认关闭，不改变同步行为；令牌与端口写入程序目录的 `keysync_api.json`（密钥文件，勿提交或分享）。接口、鉴权与安全边界见 [docs/AI维护接口.md](docs/AI维护接口.md)。
 
 ```powershell
 python ffxiv_keysync.py --api
+# 测试用：额外开放「开关同步 / 开关侧键同步」两个 POST 端点（等价人工点按，逐次写审计日志）
+python ffxiv_keysync.py --api-test
 ```
+
+`--api-test` 仅用于测试期替代人工反复点按，不发按键、不改配置、不传送、不关进程；不带该参数时这两个路径返回 `403`。
 
 更详细的原理、配置字段、验收清单与常见问题见 [维护说明.txt](维护说明.txt)；界面设计规范见 [docs/UI设计规范.md](docs/UI设计规范.md)，完整版本记录见 [docs/版本历史.md](docs/版本历史.md)，本次更新报告见 [docs/release-v2.8.0-report.md](docs/release-v2.8.0-report.md)。
 
@@ -201,7 +205,7 @@ python ffxiv_keysync.py --api
 ffxiv_keysync.py       启动入口与兼容层（鼠标卡死检测.py 仍按此导入）
 keysync/               核心包：common（平台基础）/ config（配置与传送解析）/ inject（注入）
                        / memory（只读内存）/ engine（同步引擎、自动校准、自动传送）/ ui（界面）
-                       / api（只读本机 AI 维护接口，仅 --api 开启）
+                       / api（本机 AI 维护接口，默认只读；--api-test 开测试控制）
 tests/                 pytest 自动化用例（配置迁移、传送解析、看门狗判定、sanitize、日志轮转等）
 pytest.ini             pytest 配置
 requirements-dev.txt   开发/测试/打包依赖（pytest / pyflakes / PyInstaller，非运行依赖）
@@ -209,17 +213,22 @@ icon-final/            图标资源（ff14_keysync.ico 与多尺寸 PNG，含主
 狒狒猫分身.spec         PyInstaller 打包配置（upx=False）
 鼠标卡死检测.py         独立鼠标锁定/光标钉死检测脚本
 启动.cmd               以管理员身份启动的辅助脚本
+使用说明.txt            玩家包内的精简使用说明（免费开源声明 + 风险提示 + 快速上手 + 默认键 + 常见问题）
 维护说明.txt            维护入口：功能概述、软件原理、打包发布、测试验收、FAQ、文档约定
 docs/UI设计规范.md       UI 设计系统：token、共用组件、版面高度、状态与文案规范
-docs/AI维护接口.md      本机只读 AI 维护接口（--api）：启动、鉴权、接口、安全边界
+docs/AI维护接口.md       本机 AI 维护接口（--api 只读；--api-test 测试控制）：启动、鉴权、接口、安全边界
 docs/版本历史.md         完整版本历史（v1.0.0 → v2.8.0，最新在上）
 docs/release-v2.8.0-report.md  v2.8.0 更新报告：功能、安全边界、工程与验证细节
+docs/代码审查清单.md      提交/合并/发版前逐项对照（Windows API、ctypes、线程、测试、契约、PyInstaller）
+docs/真机验证清单.md      v2.8.0 评审真机验收 4.1~4.13（标注阻塞发版项）
+docs/审查待办_v2.8.md     评审待办 F01~F25（P0/P1/P2，可勾选，含一行修复方向与验证方式）
 AGENTS.md               AI 维护导航：按任务查表、硬约束、验证命令、文档与 Wiki 入口（AI 先读这里）
 LICENSE                MIT License
 ```
 
 ## 已知限制
 
+- **v2.8.1 已修复：设置窗口「键位设置」页签内录制快捷键不可用**（v2.8.0 已知问题：按录制后界面停在“请按快捷键…”，取消也不刷新界面）。修复与验证记录见 [docs/审查待办_v2.8.md](docs/审查待办_v2.8.md) 的 F01。
 - 跟随模式需要小号与主号处于同一队伍，且 `/follow <N>` 中的 N 要与队伍列表位次一致（主号在 1 号位时小号通常填 `<2>`）。
 - 跟随宏键不要与小号“确定”键冲突。
 - 自动切回同步目前仅键盘触发，不包含鼠标左键/侧键；移动键仅支持单键。

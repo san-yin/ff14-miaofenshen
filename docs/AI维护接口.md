@@ -1,24 +1,30 @@
-# AI 维护接口（本机只读，v1）
+# AI 维护接口（本机 HTTP，v1）
 
 > 状态：**v2.8.0 新增**（2026-12-28 随 v2.8.0 发布；与未单独发布的 v2.7.0 加固/UI/传送修复合并为同一版本，`APP_VERSION` 为 `v2.8.0`）。
-> 这一版只给 AI 维护者一双“只读的眼睛”：查询运行状态、事件流与自动传送遥测。**不提供**开始/停止同步、发按键、改配置、关程序等任何写操作。
+> v2.8.0 时只有“只读的眼睛”：查询运行状态、事件流与自动传送遥测，**不提供**开始/停止同步、发按键、改配置、关程序等任何写操作。
+> **未发布改动（`APP_VERSION` 仍为 v2.8.0）**：新增 `--api-test` 显式开关，开启后额外提供两个测试用控制端点（切换同步开关、切换鼠标侧键同步开关），等价于人工点按界面开关，每次调用写审计日志。详见下文「测试用控制接口」；默认 `--api` 仍是纯只读。
 
 ## 它是什么
 
-猫分身带 `--api` 启动时，会在本机 `127.0.0.1` 的**随机端口**开启只读 HTTP 接口，供 AI / 维护脚本查询运行状态、事件流与自动传送遥测；不带 `--api` 时完全不启动，也不监听端口。接口不改变原有同步、界面与配置行为。
+猫分身带 `--api` 启动时，会在本机 `127.0.0.1` 的**随机端口**开启 HTTP 接口，供 AI / 维护脚本查询运行状态、事件流与自动传送遥测；不带 `--api` 时完全不启动，也不监听端口。接口不改变原有同步、界面与配置行为。
+
+带 `--api-test`（隐含 `--api`）时，额外开放**仅用于测试**的两个控制端点，让 AI/脚本能代替人工反复点按同步开关，省掉纯手工作业。
 
 ## 启动与运行时文件
 
 ```powershell
 # 源码运行
 python ffxiv_keysync.py --api
+python ffxiv_keysync.py --api-test   # 只读接口 + 测试控制端点
 # 打包后的 exe
 .\狒狒猫分身.exe --api
+.\狒狒猫分身.exe --api-test
 ```
 
 - 默认关闭。启动后先播放约 3 秒开场动画，随后引擎与接口一起就绪。
 - 就绪后在**程序目录**生成 `keysync_api.json`（启动参数 `--api` 时该文件必然出现；源码运行在项目根目录，冻结 exe 在其所在目录）。
-- 文件内容：`host`、`port`、`token`、`pid`、`app`、`app_version`、`started_at`、`url`、`api_version`、`read_only`。
+- 文件内容：`host`、`port`、`token`、`pid`、`app`、`app_version`、`started_at`、`url`、`api_version`、`read_only`、`test_actions`。
+- 带 `--api-test` 时同目录另生成 `keysync_api_audit.log`（每次控制调用一行，制表符分隔：时间、来源地址、动作、结果）；超过 512 KB 在下次启动时归档为 `.1`。
 - **`keysync_api.json` 含本机令牌，属于密钥文件**：已加入 `.gitignore`，不要提交、截图、上传或发给别人。正常退出时自动删除；异常退出可能残留旧文件，下次启动会覆盖；客户端可对比文件里的 `pid` 与 `/status` 返回的 `pid` 判断是否同一实例。
 - 接口启动失败（例如端口或信息文件写入失败）只在运行日志写入“AI 维护接口启动失败…”，不影响主程序使用。
 
@@ -29,17 +35,20 @@ python ffxiv_keysync.py --api
   - `Authorization: Bearer <token>`
   - `X-Keysync-Token: <token>`
 - `Host` 头必须为本机地址（`127.0.0.1` / `localhost` / `[::1]`）且端口匹配，用于降低 DNS 重绑定/代理误转发风险。
-- 只支持 `GET`；`POST` / `PUT` / `PATCH` / `DELETE` / `OPTIONS` 一律返回 `405`（只读）。未知路径 `404`；查询参数非法 `400`；令牌错误 `401`；`Host` 不合法 `403`；内部快照异常 `500`；遥测提供者未就绪 `503`（均返回 JSON `{ "ok": false, "error": "..." }`）。
+- 方法边界：默认（`--api`）只支持 `GET`，其它方法一律 `405`。带 `--api-test` 时，**只有** `POST /api/v1/test/sync`、`POST /api/v1/test/side` 可用，其余路径的 `POST` 仍 `405`，`PUT` / `PATCH` / `DELETE` / `OPTIONS` 永远 `405`。
+- 错误码：未知路径 `404`；查询参数/请求体非法 `400`；令牌错误 `401`；`Host` 不合法 `403`；控制端点未开启 `403`；内部异常 `500`；遥测提供者未就绪 `503`（均返回 JSON `{ "ok": false, "error": "..." }`）。
 - **不要把端口或令牌转发到公网、反向代理、内网穿透或共享给不可信脚本**。这是给本机维护脚本/AI 用的，不是远程控制接口。
-- 当前没有写/控制接口：不能开始或停止同步、不能发送按键或鼠标、不能改配置、不能触发传送、不能关闭程序。
+- 即便开启 `--api-test`，也**没有**发送按键/鼠标、改配置、触发传送、关闭程序、结束进程的能力；两个控制端点只切开关。
 
 ## 接口
 
 ### GET /api/v1/health
 
 ```json
-{ "ok": true, "api_version": 1, "read_only": true, "pid": 12345, "time": "2026-12-27T16:39:56+08:00" }
+{ "ok": true, "api_version": 1, "read_only": true, "test_actions": [], "pid": 12345, "time": "2026-12-27T16:39:56+08:00" }
 ```
+
+`read_only` 与 `test_actions` 一起描述当前进程的控制面：默认 `read_only: true`、`test_actions: []`；带 `--api-test` 时为 `read_only: false`、`test_actions: ["side", "sync"]`。
 
 ### GET /api/v1/status
 
@@ -151,6 +160,46 @@ python tools\ai_teleport_probe.py --samples 1 --jsonl
 
 脚本只对 `/api/v1/teleport` 发 GET，校验 `read_only` 与 `pid` 一致，不跟随重定向、不走系统代理；每帧打印阶段、状态文案、最近目标和最近动作，可在阶段变化时留下测试轨迹。它没有开始测试、自动重试或注入按键的能力。
 
+## 测试用控制接口（`--api-test`，未发布）
+
+> 目的：测试期让 AI/维护脚本代替人工反复点按开关（例如钩子生命周期回归要开关同步上百次），省掉纯体力点击。**只切开关**，不发按键、不改配置、不触发传送、不结束进程。
+
+启动：`python ffxiv_keysync.py --api-test` 或 `.\狒狒猫分身.exe --api-test`（自带 `--api`，否则不需要单独加）。未带该参数时这两个路径一律返回 `403`。
+
+### POST /api/v1/test/sync
+
+请求体必须是 JSON 对象，且 `enabled` 必须是布尔值（`1`、`"true"`、缺省都不算）：
+
+```powershell
+$info = Get-Content .\keysync_api.json -Raw -Encoding UTF8 | ConvertFrom-Json
+$h = @{ Authorization = "Bearer $($info.token)"; "Content-Type" = "application/json" }
+Invoke-RestMethod "$($info.url)/api/v1/test/sync" -Method Post -Headers $h -Body '{"enabled":true}'
+```
+
+```json
+{ "ok": true, "api_version": 1, "read_only": false, "action": "sync",
+  "enabled": true, "sync_enabled": true }
+```
+
+等价于人工点「开始/停止同步」：会同步更新主界面按钮与状态胶囊，并像手动点按一样取消「启动时自动开始」的待执行动作。真正生效仍受引擎原有校验（例如未勾选 2 个窗口时只记提示）。
+
+### POST /api/v1/test/side
+
+切换「同步鼠标侧键」（等价人工勾选/取消该复选框，走同一条 `trace` 回调 → `engine.set_side_sync`）：
+
+```json
+{ "ok": true, "api_version": 1, "read_only": false, "action": "side",
+  "enabled": false, "side_sync": false }
+```
+
+### 行为与审计
+
+- 两个动作都**投递给界面线程执行**（HTTP 线程只入队并等待，最多 3 秒），避免跨线程碰 Tk 变量；超时或界面线程异常返回 `500`。
+- 每次调用（含被拒绝的请求体）追加一行到程序目录 `keysync_api_audit.log`：
+  `2026-12-29T10:11:12+08:00<TAB>127.0.0.1<TAB>sync<TAB>ok enabled=true`；失败写 `error: <异常类型>: <异常信息>`。文件超过 512 KB 在下次启动时轮转为 `.1`（只留一份）。
+- 令牌 / `Host` 校验与 GET 完全一致；鉴权失败不会触发任何动作，也不写审计。
+- 取消方式：不带 `--api-test` 重启即可；不需要改配置（该开关不落盘）。
+
 ## 安全与运维备注
 
 - 令牌是每次启动随机生成的（`secrets.token_urlsafe(32)`），不使用固定口令。
@@ -160,13 +209,13 @@ python tools\ai_teleport_probe.py --samples 1 --jsonl
 
 ## 后续（尚未实现，需另行确认）
 
-- 语义化控制（开始/停止同步、定点留守、跟随开关）——必须另行设计鉴权/开关/审计，且需要三音同意后才做。
+- 其它语义化控制（定点留守、跟随开关、自动传送开关、自动校准开关）—— `--api-test` 目前只放开同步与侧键两项，扩项需三音确认。
 - “测试隔离模式”（临时目录、禁用真实注入/不触发真实游戏操作）。
 - 传送确认框/费用弹窗类型等更深 UI 状态（菜单是否打开与当前选中行已由 B 阶段 `AddonTeleport` 只读校验接入；弹窗类型等未识别时保持 `unknown`）。
 - 轻量命令行客户端或 MCP 包装。
 
 ## 相关文件与测试
 
-- 实现：`keysync/api.py`、`keysync/telemetry.py`；主程序接入：`keysync/ui/app.py`（`--api`）；轮询脚本：`tools/ai_teleport_probe.py`。
-- 测试：`tests/test_api.py`（运行时信息、鉴权、Host 限制、状态/事件/传送遥测、错误路径、纯函数过滤）、`tests/test_telemetry.py`（未知 UI、阶段/尝试/动作记录与深拷贝）。
+- 实现：`keysync/api.py`、`keysync/telemetry.py`；主程序接入：`keysync/ui/app.py`（`--api` / `--api-test`）；轮询脚本：`tools/ai_teleport_probe.py`。
+- 测试：`tests/test_api.py`（运行时信息、鉴权、Host 限制、状态/事件/传送遥测、测试控制端点、错误路径、纯函数过滤）、`tests/test_telemetry.py`（未知 UI、阶段/尝试/动作记录与深拷贝）。
 - 运行：`python -m pytest tests/test_api.py tests/test_telemetry.py -q`
