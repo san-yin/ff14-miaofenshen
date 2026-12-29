@@ -23,7 +23,7 @@ from ..api import API_VERSION, LocalApiServer, filter_events
 from ..telemetry import unavailable_snapshot
 from .dialogs import KeySettingsDialog, TeleportSettingsDialog
 from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FOLLOW, UI_FOLLOW_BORDER, UI_FOLLOW_DARK, UI_FOLLOW_SOFT, UI_FOLLOW_SOFT_HOVER, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_MONO_SMALL, UI_FONT_SECTION_TITLE, UI_FONT_SMALL, UI_FONT_TITLE, UI_INPUT_BG, UI_LOG_BG, UI_LOG_COUNT, UI_LOG_OK, UI_LOG_TEXT, UI_LOG_TS, UI_LOG_WARN, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_SUCCESS_SOFT, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_PRESSED, UI_TEXT, UI_WARN
-from .widgets import Card, Pill, ScrollFrame, Toggle, bind_accordion_header, bind_wraplength, make_dialog_header, make_flat_button, make_focusable, make_info_block, populate_guide_text, set_pill, setup_ttk_styles
+from .widgets import Card, Pill, ScrollFrame, Toggle, ask_confirm, bind_accordion_header, bind_wraplength, make_dialog_header, make_flat_button, make_focusable, make_info_block, populate_guide_text, set_pill, setup_ttk_styles
 
 
 _log_fp = None
@@ -194,6 +194,7 @@ class App:
             self._append_log("配置读取提示：" + issue)
         self._cfg_load_issues = []
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Escape>", self._on_main_esc)
         self.root.bind("<MouseWheel>", self._on_root_mousewheel)
         self.root.bind("<Control-MouseWheel>", self._on_ctrl_mousewheel)
         self.root.bind("<Configure>", self._on_root_configure)
@@ -1486,6 +1487,7 @@ class App:
             top.geometry("620x620")
         top.transient(self.root)
         self._guide_modal = top
+        top.bind("<Escape>", lambda e: top.destroy())
         make_dialog_header(top, "使用说明",
                            "完整使用说明与常见问题集中在这里。",
                            bg=UI_BG, padx=20, top_pad=14, bottom_pad=6)
@@ -1534,6 +1536,7 @@ class App:
         top.resizable(True, True)
         top.transient(self.root)
         top.protocol("WM_DELETE_WINDOW", self._close_settings)
+        top.bind("<Escape>", self._on_settings_esc)
         setup_ttk_styles(top)
         self.settings_top = top
         self.settings_tab = None
@@ -1586,6 +1589,20 @@ class App:
         self._switch_settings_tab(tab)
         if tab == "keysync" and key_tab:
             self.settings_key_dialog._switch_tab(key_tab)
+
+    def _on_settings_esc(self, _event=None):
+        """设置窗口 Esc：键位页走面板草稿检查，功能页（即时生效无草稿）直接关闭。"""
+        dlg = getattr(self, "settings_key_dialog", None)
+        if self.settings_tab == "keysync" and dlg is not None:
+            dlg._on_esc()
+            return
+        self._close_settings()
+
+    def _on_main_esc(self, _event=None):
+        """主窗口 Esc：退出确认（默认否，Esc=否）；X / Alt+F4 仍直接走 _on_close。"""
+        ok = ask_confirm(self.root, "确认退出", "确定要关闭狒狒猫分身吗？")
+        if ok:
+            self._on_close()
 
     def _close_settings(self):
         try:

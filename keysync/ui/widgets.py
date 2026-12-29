@@ -8,7 +8,7 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 from ..common import FOLLOW_MACRO_COPY_LOG, FOLLOW_MACRO_FEEDBACK_MS, FOLLOW_MACRO_TEMPLATE, scale_px
-from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_DANGER, UI_DISABLED_BG, UI_DISABLED_FG, UI_FOLLOW, UI_FONT, UI_FONT_BODY, UI_FONT_SMALL, UI_FONT_TITLE, UI_INPUT_BG, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SPACE_LG, UI_SPACE_MD, UI_SPACE_SM, UI_SPACE_XS, UI_SUCCESS_PILL, UI_SUCCESS_SOFT, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_SURFACE_PRESSED, UI_TEXT, UI_TIP_BORDER, UI_TOGGLE_ON, UI_WARN, UI_WARN_DARK, UI_WARN_SOFT
+from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_DANGER, UI_DISABLED_BG, UI_DISABLED_FG, UI_FOLLOW, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_SMALL, UI_FONT_TITLE, UI_INPUT_BG, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SPACE_LG, UI_SPACE_MD, UI_SPACE_SM, UI_SPACE_XS, UI_SUCCESS_PILL, UI_SUCCESS_SOFT, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_SURFACE_PRESSED, UI_TEXT, UI_TIP_BORDER, UI_TOGGLE_ON, UI_WARN, UI_WARN_DARK, UI_WARN_SOFT
 
 
 def copy_follow_macro(widget, button=None, log_func=None, restore_text="复制宏", on_done=None):
@@ -324,6 +324,31 @@ def make_keycap(parent, text="", bg=UI_INPUT_BG, font=None, fg=UI_TEXT, **kw):
         highlightcolor=UI_BORDER_STRONG, **kw)
 
 
+def make_interactive_keycap(parent, text="", bg=UI_INPUT_BG, font=None, fg=UI_TEXT,
+                            on_record=None, on_clear=None, **kw):
+    """可交互键帽（键位设置基础页）：左键开始录制，右键清除。
+    键盘操作路径（Tab/Enter/空格/Delete/Backspace）2026-12-29 经三音决定删除：
+    无键盘无障碍需求，只留鼠标交互；录制中物理键由引擎钩子接管。
+    纯显示键帽仍用 make_keycap。"""
+    lbl = make_keycap(parent, text, bg=bg, font=font, fg=fg, **kw)
+    lbl.configure(cursor="hand2", highlightthickness=2,
+                  highlightbackground=UI_BORDER_STRONG, highlightcolor=UI_PRIMARY)
+
+    def _record(_event=None):
+        if on_record is not None:
+            on_record()
+        return "break"
+
+    def _clear(_event=None):
+        if on_clear is not None:
+            on_clear()
+        return "break"
+
+    lbl.bind("<Button-1>", _record)
+    lbl.bind("<Button-3>", _clear)
+    return lbl
+
+
 def make_info_block(parent, text, bg=UI_SURFACE_ALT, fg=UI_MUTED_STRONG, font=None):
     """轻量说明块：浅底 + 细边框 + 9pt 可读文案，替代低对比小字墙。"""
     box = tk.Frame(parent, bg=bg, highlightthickness=1, highlightbackground=UI_BORDER,
@@ -458,6 +483,65 @@ def make_dialog_footer(parent, padx=20, top_pad=8, bottom_pad=14, before=None):
         kw["before"] = before
     footer.pack(**kw)
     return footer
+
+
+def ask_confirm(parent, title, message, yes_text="是", no_text="否"):
+    """自绘轻量确认框（v2.8.2 K04）：是/否两键，默认焦点「否」，Esc / 右上角 X = 否；返回 True=是。
+
+    原生 messagebox.askyesno 只有 是/否 两键时 Windows 会忽略 Esc（2026-12-29 探针实测），
+    无法满足「确认框内 Esc=否」，故用共用 token 自绘；模态（grab_set + wait_window）。
+    """
+    top = tk.Toplevel(parent)
+    top.title(title)
+    top.configure(bg=UI_BG)
+    top.resizable(False, False)
+    top.transient(parent)
+    result = {"ok": False}
+
+    def _finish(ok):
+        result["ok"] = bool(ok)
+        try:
+            top.grab_release()
+        except Exception:
+            pass
+        try:
+            top.destroy()
+        except Exception:
+            pass
+
+    top.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
+    top.bind("<Escape>", lambda e: _finish(False))
+    make_dialog_header(top, title, None, bg=UI_BG, padx=20, top_pad=14, bottom_pad=4)
+    lines = message.split("\n")
+    for i, line in enumerate(lines):
+        lbl = tk.Label(top, text=line, bg=UI_BG, fg=UI_TEXT, font=UI_FONT_BODY,
+                       justify="left", anchor="w", wraplength=scale_px(320))
+        lbl.pack(fill="x", padx=scale_px(20),
+                 pady=(0, scale_px(4 if i < len(lines) - 1 else 12)))
+        bind_wraplength(lbl, top, margin=44)
+    footer = tk.Frame(top, bg=UI_BG)
+    footer.pack(fill="x", padx=scale_px(20), pady=(0, scale_px(14)))
+    yes_btn = make_flat_button(footer, yes_text, lambda: _finish(True), "secondary",
+                               font=UI_FONT_BUTTON, padx=16, pady=6)
+    yes_btn.pack(side="right", padx=(scale_px(8), 0))
+    no_btn = make_flat_button(footer, no_text, lambda: _finish(False), "primary",
+                              font=UI_FONT_BUTTON, padx=16, pady=6)
+    no_btn.pack(side="right")
+    make_focusable(yes_btn)
+    make_focusable(no_btn, focus_color=UI_PRIMARY_DARK)
+    top.update_idletasks()
+    w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+    try:
+        rx, ry = parent.winfo_rootx(), parent.winfo_rooty()
+        rw, rh = parent.winfo_width(), parent.winfo_height()
+        x, y = rx + (rw - w) // 2, ry + (rh - h) // 2
+    except Exception:
+        x = y = 100
+    top.geometry("%dx%d+%d+%d" % (w, h, max(0, x), max(0, y)))
+    top.grab_set()
+    no_btn.focus_set()
+    parent.wait_window(top)
+    return result["ok"]
 
 
 def setup_ttk_styles(root):

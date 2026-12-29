@@ -78,6 +78,7 @@ def test_config_load_disables_park_when_conflicting_with_teleport_toggle(tmp_pat
 # ---------- 键位面板层 ----------
 
 class FakeDraftDialog:
+    _binding_issues = KeySettingsDialog._binding_issues
     _check_hotkey_conflict = KeySettingsDialog._check_hotkey_conflict
     HOTKEYS = KeySettingsDialog.HOTKEYS
 

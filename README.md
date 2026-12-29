@@ -7,7 +7,7 @@
 <p align="center">FF14 双开键鼠同步工具 · 前台零注入 · 原生鼠标同步 · 自动校准纠偏 · 跨图自动传送 · 自动同意邀请 · 跟随模式 · 定点留守 · 场地技能宏同步</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v2.8.1-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-v2.8.2-blue" alt="version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey" alt="platform">
 </p>
@@ -46,8 +46,8 @@
 ## 下载与运行
 
 1. 打开本仓库的 **Releases** 页面，下载最新版本压缩包：
-   - `狒狒猫分身-v2.8.1-win64.zip`（推荐，普通玩家使用；内含 exe、启动.cmd、使用说明.txt、LICENSE 四件；GitHub Releases 会自动剥除附件名中的中文，页面实际显示为 `-v2.8.1-win64.zip`，以页面为准）
-   - `狒狒猫分身-v2.8.1-source.zip`（源码/开发者，包含源码、图标资源、README、维护说明与 docs/；页面实际显示为 `-v2.8.1-source.zip`）
+   - `狒狒猫分身-v2.8.2-win64.zip`（推荐，普通玩家使用；内含 exe、启动.cmd、使用说明.txt、LICENSE 四件；GitHub Releases 会自动剥除附件名中的中文，页面实际显示为 `-v2.8.2-win64.zip`，以页面为准）
+   - `狒狒猫分身-v2.8.2-source.zip`（源码/开发者，包含源码、图标资源、README、维护说明与 docs/；页面实际显示为 `-v2.8.2-source.zip`）
 2. 解压到任意目录，双击 `狒狒猫分身.exe`（或 `启动.cmd`）。
 3. 程序会自动请求管理员权限，请点击“是”。
 4. 启动顺序建议：**先以管理员身份启动本程序，再登录游戏客户端**；多开场景先在游戏启动器勾选多开支持再启动游戏实例。
@@ -220,15 +220,15 @@ docs/AI维护接口.md       本机 AI 维护接口（--api 只读；--api-test 
 docs/版本历史.md         完整版本历史（v1.0.0 → v2.8.0，最新在上）
 docs/release-v2.8.0-report.md  v2.8.0 更新报告：功能、安全边界、工程与验证细节
 docs/代码审查清单.md      提交/合并/发版前逐项对照（Windows API、ctypes、线程、测试、契约、PyInstaller）
-docs/真机验证清单.md      v2.8.0 评审真机验收 4.1~4.13（标注阻塞发版项）
-docs/审查待办_v2.8.md     评审待办 F01~F25（P0/P1/P2，可勾选，含一行修复方向与验证方式）
+docs/真机验证清单.md      真机验收 4.1~4.14（v2.8.0）+ 第五节（v2.8.2 K01~K06 已验收），标注阻塞发版项
+docs/审查待办_v2.8.2.md   当前批次待办 K01~K06（可勾选）；v2.8 的 F01~F25 已归档至 docs/archive/reviews/v2.8/
 AGENTS.md               AI 维护导航：按任务查表、硬约束、验证命令、文档与 Wiki 入口（AI 先读这里）
 LICENSE                MIT License
 ```
 
 ## 已知限制
 
-- **v2.8.1 已修复：设置窗口「键位设置」页签内录制快捷键不可用**（v2.8.0 已知问题：按录制后界面停在“请按快捷键…”，取消也不刷新界面）。修复与验证记录见 [docs/审查待办_v2.8.md](docs/审查待办_v2.8.md) 的 F01。
+- **v2.8.1 已修复：设置窗口「键位设置」页签内录制快捷键不可用**（v2.8.0 已知问题：按录制后界面停在“请按快捷键…”，取消也不刷新界面）。修复与验证记录见 [docs/archive/reviews/v2.8/审查待办_v2.8.md](docs/archive/reviews/v2.8/审查待办_v2.8.md) 的 F01。
 - 跟随模式需要小号与主号处于同一队伍，且 `/follow <N>` 中的 N 要与队伍列表位次一致（主号在 1 号位时小号通常填 `<2>`）。
 - 跟随宏键不要与小号“确定”键冲突。
 - 自动切回同步目前仅键盘触发，不包含鼠标左键/侧键；移动键仅支持单键。

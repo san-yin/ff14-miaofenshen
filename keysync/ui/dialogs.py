@@ -11,7 +11,7 @@ from ..common import DEFAULT_MOVE_KEYS, FOLLOW_MACRO_COPY_HINT, FOLLOW_WL_SLOTS,
 from ..config import AETHERITE_CATALOG, HOUSING_SLOTS, HOUSING_WARDS, HOUSING_WARD_TO_MAP, build_ground_macro_template, build_housing_from_teleport_list, default_config, default_ground_slot, describe_binding_issue, normalize_ground_placeholder, normalize_move_key, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profile, sanitize_teleport_profiles, sanitize_whitelist, validate_binding_set
 from ..memory import detect_ffxiv_character_names, get_last_detected_character_names, read_character_teleport_data, read_teleport_data_for_names
 from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FAINT, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_CARD_TITLE, UI_FONT_SMALL, UI_INPUT_BG, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SPACE_SM, UI_SUCCESS, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_TEXT, UI_TIP_BG, UI_TIP_BORDER, UI_WARN, UI_WARN_DARK
-from .widgets import Card, Pill, ScrollFrame, bind_accordion_header, bind_wraplength, copy_follow_macro, make_dialog_footer, make_dialog_header, make_flat_button, make_focusable, make_form_row, make_info_block, make_keycap, set_activation_guard, set_button_enabled, set_button_kind, set_pill, setup_ttk_styles, style_tab_button
+from .widgets import Card, Pill, ScrollFrame, ask_confirm, bind_accordion_header, bind_wraplength, copy_follow_macro, make_dialog_footer, make_dialog_header, make_flat_button, make_focusable, make_form_row, make_info_block, make_interactive_keycap, make_keycap, set_activation_guard, set_button_enabled, set_button_kind, set_pill, setup_ttk_styles, style_tab_button
 
 
 def _hide_window_for_first_layout(win):
@@ -53,10 +53,15 @@ class KeySettingsDialog:
         ("teleport", "传送菜单键", "先在游戏里把通用技能「传送」拖到小号热键栏并绑定一个按键，再在这里录制相同按键；跨图自动传送时用它打开小号传送界面。"),
     ]
 
-    def __init__(self, app, initial_tab="basic", container=None, top=None):
-        self.app = app
-        self.engine = app.engine
-        self.draft = {
+    # 底部状态行文案（K03）：基础/放行/移动三页共用空闲默认；反馈短暂显示后回落。
+    STATUS_IDLE_DEFAULT = "请选择更改按键的功能。单击右键可以解除设置。"
+    STATUS_RECORDING = "请输入更改功能的按键。"
+    STATUS_FEEDBACK_MS = 5000
+
+    def _draft_baseline(self):
+        """按 app 当前已保存值重建草稿基线（与打开面板时同一套取值）。"""
+        app = self.app
+        return {
             "toggle": [app.hotkey_mods, app.hotkey_vk],
             "follow": [app.follow_hotkey_mods, app.follow_hotkey_vk],
             "park": [getattr(app, "park_hotkey_mods", 0), getattr(app, "park_hotkey_vk", VK_G)],
@@ -68,10 +73,15 @@ class KeySettingsDialog:
             "move": self._pad_move(app.move_keys),
             "ground": self._pad_ground(app.ground_macros),
         }
+
+    def __init__(self, app, initial_tab="basic", container=None, top=None):
+        self.app = app
+        self.engine = app.engine
+        self.draft = self._draft_baseline()
         self.recording_target = None
+        self._status_timer = None
         self.active_tab = initial_tab
         self.value_labels = {}
-        self.record_btns = {}
         self.follow_copy_btn = None
         self.follow_copy_hint_lbl = None
         self.wl_buttons = {}
@@ -102,6 +112,7 @@ class KeySettingsDialog:
             self.top.transient(app.root)
             self.top.protocol("WM_DELETE_WINDOW", self._on_cancel)
         self._build()
+        self._bind_tab_traversal_block()
         self._refresh()
         self._switch_tab(initial_tab)
         if not self._embedded:
@@ -231,6 +242,26 @@ class KeySettingsDialog:
             set_activation_guard(btn, lambda: self.recording_target is None)
         return btn
 
+    def _bind_tab_traversal_block(self):
+        """键位设置窗不做 Tab 焦点导航：窗口级吞掉 Tab / Shift-Tab。
+
+        内嵌进设置窗时只在键位页签可见期间生效，功能设置页签的 Tab 遍历不受影响。
+        """
+        for seq in ("<Tab>", "<Shift-Tab>"):
+            try:
+                self.top.bind(seq, self._block_tab_traversal, add="+")
+            except Exception:
+                pass
+
+    def _block_tab_traversal(self, _event=None):
+        if self._embedded:
+            try:
+                if not self._container.winfo_ismapped():
+                    return None
+            except Exception:
+                return None
+        return "break"
+
     @staticmethod
     def _pad_wl(values):
         out = [normalize_wl_entry(v) for v in list(values)[:FOLLOW_WL_SLOTS]]
@@ -293,7 +324,6 @@ class KeySettingsDialog:
         self.tab_frames["basic"] = basic
         basic.grid_columnconfigure(0, weight=1)
         basic.grid_columnconfigure(2, minsize=scale_px(66))
-        self.clear_btns = {}
         for row_idx, (key, title, sub) in enumerate(self.HOTKEYS):
             left = tk.Frame(basic, bg=UI_CARD)
             left.grid(row=row_idx, column=0, sticky="ew", padx=(0, scale_px(8)), pady=scale_px(5))
@@ -303,7 +333,10 @@ class KeySettingsDialog:
                                    justify="left", anchor="w", wraplength=scale_px(180))
                 sub_lbl.pack(fill="x", anchor="w")
                 bind_wraplength(sub_lbl, left, margin=4)
-            val = make_keycap(basic, "未设置", width=18, anchor="center", font=(UI_FONT, 9, "bold"))
+            val = make_interactive_keycap(
+                basic, "未设置", width=18, anchor="center", font=(UI_FONT, 9, "bold"),
+                on_record=lambda k=key: self._begin_record(k),
+                on_clear=lambda k=key: self._on_clear_request(k))
             val.grid(row=row_idx, column=1, sticky="e", padx=(scale_px(8), scale_px(8)),
                      pady=scale_px(5))
             self.value_labels[key] = val
@@ -318,19 +351,9 @@ class KeySettingsDialog:
             else:
                 tk.Frame(basic, bg=UI_CARD, width=1, height=1).grid(
                     row=row_idx, column=2, sticky="e", padx=(0, scale_px(4)))
-            b = make_flat_button(basic, "录制", lambda k=key: self._begin_record(k),
-                                 "secondary", font=UI_FONT_SMALL, padx=10, pady=4, width=9)
-            b.grid(row=row_idx, column=3, sticky="e", padx=(0, scale_px(4)), pady=scale_px(5))
-            self._focus_btn(b)
-            self.record_btns[key] = b
-            clear_btn = make_flat_button(basic, "清除", lambda k=key: self._clear_binding(k),
-                                         "ghost", font=UI_FONT_SMALL, padx=8, pady=4, width=5)
-            clear_btn.grid(row=row_idx, column=4, sticky="e", pady=scale_px(5))
-            self._focus_btn(clear_btn)
-            self.clear_btns[key] = clear_btn
         self.follow_copy_hint_lbl = tk.Label(basic, text="", bg=UI_CARD, fg=UI_SUCCESS_TEXT,
                                              font=UI_FONT_SMALL, justify="left", anchor="w")
-        self.follow_copy_hint_lbl.grid(row=len(self.HOTKEYS), column=0, columnspan=5, sticky="ew",
+        self.follow_copy_hint_lbl.grid(row=len(self.HOTKEYS), column=0, columnspan=3, sticky="ew",
                                        pady=(scale_px(2), 0))
         bind_wraplength(self.follow_copy_hint_lbl, basic, margin=4)
 
@@ -345,7 +368,6 @@ class KeySettingsDialog:
         p_fix.pack(side="right")
         tk.Label(wl_tab, text="自定义槽位（1~5）", bg=UI_CARD, fg=UI_TEXT,
                  font=(UI_FONT, 10, "bold")).pack(anchor="w", pady=(scale_px(8), scale_px(2)))
-        self.wl_clear_btns = {}
         for i in range(FOLLOW_WL_SLOTS):
             r, _left, right = make_form_row(wl_tab, "槽位 %d" % (i + 1), title_width=7)
             r.pack(fill="x", pady=scale_px(3))
@@ -353,12 +375,8 @@ class KeySettingsDialog:
                                  "secondary", font=UI_FONT_SMALL, padx=10, pady=4, width=16)
             b.pack(side="left", padx=(0, scale_px(8)))
             self._focus_btn(b)
+            b.bind("<Button-3>", lambda e, idx=i: self._on_clear_request("wl%d" % idx))
             self.wl_buttons[i] = b
-            clr = make_flat_button(right, "清除", lambda idx=i: self._clear_slot(idx),
-                                   "ghost", font=UI_FONT_SMALL, padx=8, pady=4, width=5)
-            clr.pack(side="left")
-            self._focus_btn(clr)
-            self.wl_clear_btns[i] = clr
         wl_box, _ = make_info_block(
             wl_tab,
             "点击槽位后按任意单键或 Ctrl/Alt/Shift 组合键加入白名单（例如 Ctrl + Space）；录制时按 Delete/Backspace 清空该槽，Esc 取消。\n"
@@ -372,7 +390,6 @@ class KeySettingsDialog:
             move_tab, "跟随模式下这些键只用于主号移动：不会触发自动切回完全映射，也不会转发给小号。")
         mv_box.pack(fill="x", pady=(0, scale_px(6)))
         dir_names = ("向前移动", "向后移动", "向左移动", "向右移动")
-        self.move_clear_btns = {}
         for i in range(MOVE_KEY_SLOTS):
             r, _left, right = make_form_row(move_tab, dir_names[i], title_width=8)
             r.pack(fill="x", pady=scale_px(3))
@@ -380,12 +397,8 @@ class KeySettingsDialog:
                                  "secondary", font=UI_FONT_SMALL, padx=10, pady=4, width=16)
             b.pack(side="left", padx=(0, scale_px(8)))
             self._focus_btn(b)
+            b.bind("<Button-3>", lambda e, idx=i: self._on_clear_request("mv%d" % idx))
             self.move_buttons[i] = b
-            clr = make_flat_button(right, "清除", lambda idx=i: self._clear_move(idx),
-                                   "ghost", font=UI_FONT_SMALL, padx=8, pady=4, width=5)
-            clr.pack(side="left")
-            self._focus_btn(clr)
-            self.move_clear_btns[i] = clr
         mv_box2, _ = make_info_block(
             move_tab,
             "点击槽位后按任意单键录制（仅单键，不支持组合键）；录制时按 Delete/Backspace 清空该槽，Esc 取消。\n"
@@ -503,8 +516,25 @@ class KeySettingsDialog:
             self.scroll.sync_scrollbar()
         except Exception:
             pass
+        if self.recording_target is not None:
+            self._set_status(self.STATUS_RECORDING, UI_PRIMARY, transient=False)
+        else:
+            self._set_status(self._status_default(), UI_MUTED, transient=False)
 
-    def _set_status(self, text, color=UI_MUTED):
+    def _status_default(self):
+        if self.active_tab in ("basic", "whitelist", "move"):
+            return self.STATUS_IDLE_DEFAULT
+        return ""
+
+    def _cancel_status_timer(self):
+        if getattr(self, "_status_timer", None) is not None:
+            try:
+                self.top.after_cancel(self._status_timer)
+            except Exception:
+                pass
+            self._status_timer = None
+
+    def _set_status(self, text, color=UI_MUTED, transient=True):
         try:
             if color == UI_MUTED:
                 color = UI_MUTED_STRONG
@@ -515,6 +545,24 @@ class KeySettingsDialog:
             self.status_lbl.configure(text=text, fg=color)
         except Exception:
             pass
+        self._cancel_status_timer()
+        if transient and text:
+            try:
+                self._status_timer = self.top.after(self.STATUS_FEEDBACK_MS, self._status_revert)
+            except Exception:
+                self._status_timer = None
+
+    def _status_revert(self):
+        self._status_timer = None
+        try:
+            if getattr(self, "_closed", False) or not self.top.winfo_exists():
+                return
+        except Exception:
+            return
+        if self.recording_target is not None:
+            self._set_status(self.STATUS_RECORDING, UI_PRIMARY, transient=False)
+        else:
+            self._set_status(self._status_default(), UI_MUTED, transient=False)
 
     def _name(self, target):
         if target.startswith("wl"):
@@ -538,8 +586,6 @@ class KeySettingsDialog:
             if rec:
                 lbl.configure(text="请按快捷键…", bg=UI_PRIMARY_SOFT, fg=UI_PRIMARY_DARK,
                               highlightbackground=UI_PRIMARY)
-                set_button_kind(self.record_btns[key], "recording")
-                self.record_btns[key].configure(text="按下按键…")
             else:
                 if vk:
                     lbl.configure(text=format_binding(mods, vk), bg=UI_INPUT_BG, fg=UI_TEXT,
@@ -547,10 +593,6 @@ class KeySettingsDialog:
                 else:
                     lbl.configure(text="未设置", bg=UI_INPUT_BG, fg=UI_MUTED_STRONG,
                                   highlightbackground=UI_BORDER_STRONG)
-                rb = self.record_btns[key]
-                set_button_kind(rb, getattr(rb, "_ui_base_kind", "secondary"))
-                rb.configure(text="录制")
-            set_button_enabled(self.clear_btns[key], bool(vk))
         for i in range(FOLLOW_WL_SLOTS):
             entry = self.draft["wl"][i] if i < len(self.draft["wl"]) else (0, 0)
             m, vk = entry
@@ -565,7 +607,6 @@ class KeySettingsDialog:
                     b.configure(text=format_wl_entry(m, vk), fg=UI_TEXT)
                 else:
                     b.configure(text="未设置", fg=UI_MUTED_STRONG)
-            set_button_enabled(self.wl_clear_btns[i], bool(vk))
         for i in range(MOVE_KEY_SLOTS):
             vk = self.draft["move"][i] if i < len(self.draft["move"]) else 0
             rec = (self.recording_target == "mv%d" % i)
@@ -579,7 +620,6 @@ class KeySettingsDialog:
                     b.configure(text=vk_display_name(vk, 0, False), fg=UI_TEXT)
                 else:
                     b.configure(text="未设置", fg=UI_MUTED_STRONG)
-            set_button_enabled(self.move_clear_btns[i], bool(vk))
         for i in range(GROUND_MACRO_SLOTS):
             slot = self.draft["ground"][i] if i < len(self.draft["ground"]) else default_ground_slot()
             rec = (self.recording_target == "gm%d" % i)
@@ -605,14 +645,19 @@ class KeySettingsDialog:
                 out.append((key, mods, vk))
         return out
 
-    def _check_hotkey_conflict(self, target, mods, vk):
-        """冲突判定统一走 config.validate_binding_set（与配置加载、引擎 setter 共用一套规则）。"""
+    def _binding_issues(self, target, mods, vk):
+        """目标键位的全部校验问题（唯一事实源 config.validate_binding_set）。"""
         bindings = {key: tuple(self.draft[key]) for key, _t, _s in self.HOTKEYS}
         bindings[target] = (int(mods) & 7, int(vk))
-        for issue in validate_binding_set(
-                bindings, self.draft["move"], self.draft["wl"], self.draft["ground"]):
-            if issue["key"] == target:
-                return describe_binding_issue(issue)
+        return [issue for issue in validate_binding_set(
+            bindings, self.draft["move"], self.draft["wl"], self.draft["ground"])
+            if issue["key"] == target]
+
+    def _check_hotkey_conflict(self, target, mods, vk):
+        """冲突判定统一走 config.validate_binding_set（与配置加载、引擎 setter 共用一套规则）。"""
+        issues = self._binding_issues(target, mods, vk)
+        if issues:
+            return describe_binding_issue(issues[0])
         return None
 
     def _check_wl_conflict(self, idx, mods, vk):
@@ -669,7 +714,32 @@ class KeySettingsDialog:
         self.recording_target = target
         self.engine.begin_hotkey_capture(target)
         self._refresh()
-        self._set_status("正在录制“%s”：请按新快捷键…（Esc 取消）" % self._name(target), UI_PRIMARY)
+        self._set_status(self.STATUS_RECORDING, UI_PRIMARY, transient=False)
+
+    def _on_clear_request(self, target):
+        """右键清除统一入口：录制中右键=取消录制（不误清旧键位）；
+        其他目标录制进行中忽略；已绑定才清除，未绑定无动作。"""
+        if self.recording_target == target:
+            self._stop_recording()
+            self._set_status("已取消录制", UI_MUTED)
+            return
+        if self.recording_target is not None:
+            return
+        if target.startswith("wl"):
+            idx = int(target[2:])
+            if self.draft["wl"][idx][1]:
+                self._clear_slot(idx)
+        elif target.startswith("mv"):
+            idx = int(target[2:])
+            if self.draft["move"][idx]:
+                self._clear_move(idx)
+        elif self.draft.get(target, [0, 0])[1]:
+            self._clear_binding(target)
+
+    def _reject_capture(self, target, err):
+        """拒绝提示：状态行显示 + 主界面日志留痕（K05，便于事后追溯）。"""
+        self._set_status(err, UI_WARN)
+        self.app._append_log("键位录制拒绝（%s）：%s" % (self._name(target), err))
 
     def _clear_binding(self, key):
         if self.recording_target == key:
@@ -715,7 +785,7 @@ class KeySettingsDialog:
                 mods &= 7
                 err = self._check_wl_conflict(idx, mods, vk)
                 if err:
-                    self._set_status(err, UI_WARN)
+                    self._reject_capture(target, err)
                 else:
                     self.draft["wl"][idx] = (mods, vk)
                     self._set_status("槽位 %d 已录制为：%s（尚未保存）" % (
@@ -728,7 +798,7 @@ class KeySettingsDialog:
             else:
                 err = self._check_move_conflict(idx, vk)
                 if err:
-                    self._set_status(err, UI_WARN)
+                    self._reject_capture(target, err)
                 else:
                     self.draft["move"][idx] = vk
                     self._set_status("%s 已录制为：%s（尚未保存）" % (
@@ -743,20 +813,42 @@ class KeySettingsDialog:
                 mods &= 7
                 err = self._check_ground_conflict(idx, mods, vk)
                 if err:
-                    self._set_status(err, UI_WARN)
+                    self._reject_capture(target, err)
                 else:
                     self.draft["ground"][idx]["mods"] = mods
                     self.draft["ground"][idx]["vk"] = vk
                     self._set_status("场地技能宏槽位 %d 已录制为：%s（尚未保存）" % (
                         idx + 1, format_wl_entry(mods, vk)), UI_SUCCESS)
         else:
-            err = self._check_hotkey_conflict(target, mods, vk)
-            if err:
-                self._set_status(err, UI_WARN)
+            mods &= 7
+            issues = self._binding_issues(target, mods, vk)
+            cross = [i for i in issues if i.get("kind") != "duplicate"]
+            if cross:
+                # 跨页签冲突（放行/移动/场地宏/空格固定规则）：维持拒绝提示，不弹覆盖框
+                self._reject_capture(target, describe_binding_issue(cross[0]))
+            elif issues:
+                # 仅基础页内部冲突：弹覆盖确认框（默认取消），确定=清空原占用功能并改绑
+                occupant = issues[0].get("other")
+                ok = ask_confirm(
+                    self.top, "键位冲突",
+                    "当前键位已设为其他功能。要更改设置吗？\n键位：%s\n当前功能：%s" % (
+                        format_hotkey(mods, vk), self._name(occupant)),
+                    yes_text="确定", no_text="取消")
+                if ok:
+                    self.draft[occupant] = [0, 0]
+                    self.draft[target] = [mods, vk]
+                    self._set_status("%s 已录制为：%s（“%s”已清除，尚未保存）" % (
+                        self._name(target), format_hotkey(mods, vk), self._name(occupant)), UI_SUCCESS)
+                    self.app._append_log("键位覆盖：%s 改绑 %s，原占用功能“%s”已清除（尚未保存）" % (
+                        self._name(target), format_hotkey(mods, vk), self._name(occupant)))
+                else:
+                    self._set_status("已取消更改，两边键位均保持原设置", UI_MUTED)
+                    self.app._append_log("键位覆盖已取消：%s 与“%s”冲突（%s），两边均未更改" % (
+                        self._name(target), self._name(occupant), format_hotkey(mods, vk)))
             else:
-                self.draft[target] = [mods & 7, vk]
+                self.draft[target] = [mods, vk]
                 self._set_status("%s 已录制为：%s（尚未保存）" % (
-                    self._name(target), format_hotkey(mods & 7, vk)), UI_SUCCESS)
+                    self._name(target), format_hotkey(mods, vk)), UI_SUCCESS)
         self._refresh()
 
     def _stop_recording(self):
@@ -766,6 +858,9 @@ class KeySettingsDialog:
                 self.engine.cancel_hotkey_capture()
             except Exception:
                 pass
+            # 取消录制也要恢复键帽/槽位外观：右键取消与 Esc 兜底分支只改状态行，
+            # 刷新统一收在这个幂等出口里（调用方再 _refresh 一次也无副作用）。
+            self._refresh()
 
     def _sync_ground_draft_from_vars(self, idx=None):
         """把场地技能宏分页的输入框/下拉框/复选框同步回草稿（仅未保存状态）。"""
@@ -898,6 +993,34 @@ class KeySettingsDialog:
         except Exception:
             pass
 
+    def _draft_dirty(self):
+        """草稿与已保存基线是否有差异（场地宏输入框先同步回草稿）。"""
+        self._sync_ground_draft_from_vars()
+        base = self._draft_baseline()
+        for key, val in base.items():
+            if key == "ground":
+                for i, slot in enumerate(val):
+                    cur = self.draft["ground"][i] if i < len(self.draft["ground"]) else {}
+                    for f in ("label", "placeholder", "passthrough", "mods", "vk"):
+                        if cur.get(f) != slot.get(f):
+                            return True
+            elif list(self.draft.get(key, [])) != list(val):
+                return True
+        return False
+
+    def _on_esc(self):
+        """Esc 出口：录制中只取消录制；有未保存草稿先确认（默认否）；否则走现有取消出口。"""
+        if self.recording_target is not None:
+            self._stop_recording()
+            self._set_status("已取消录制", UI_MUTED)
+            return
+        if self._draft_dirty():
+            ok = ask_confirm(self.top, "确认关闭",
+                             "确定要关闭吗？关闭后会放弃所有已变更的设置。")
+            if not ok:
+                return
+        self._on_cancel()
+
 
 class TeleportSettingsDialog:
     """自动传送设置弹窗：配置小号可见的住宅条目与已解锁静态以太之光。"""
@@ -919,6 +1042,7 @@ class TeleportSettingsDialog:
         self.top.resizable(True, True)
         self.top.transient(app.root)
         self.top.protocol("WM_DELETE_WINDOW", self._close)
+        self.top.bind("<Escape>", self._on_esc)
         self.draft_profiles = sanitize_teleport_profiles(getattr(app, "teleport_profiles", {}) or {})
         self._detect_job_seq = 0
         self._live_job_seq = 0
@@ -2245,6 +2369,35 @@ class TeleportSettingsDialog:
                 profiles[name] = sp
         self.app.apply_teleport_settings(
             profiles, main_name, alt_name, bool(self.bidirectional_var.get()))
+        self._close()
+
+    def _draft_dirty(self):
+        """草稿（含当前页输入框）与 app 已保存值是否有差异。"""
+        self._flush_ui_to_draft()
+        cur = sanitize_teleport_profiles(self.draft_profiles)
+        base = sanitize_teleport_profiles(getattr(self.app, "teleport_profiles", {}) or {})
+        if cur != base:
+            return True
+
+        def _norm(v):
+            v = str(v or "").strip()
+            return "" if v == "未绑定" else sanitize_character_name(v)
+
+        if _norm(self.main_name_var.get()) != sanitize_character_name(
+                getattr(self.app, "teleport_main_name", "") or ""):
+            return True
+        if _norm(self.alt_name_var.get()) != sanitize_character_name(
+                getattr(self.app, "teleport_alt_name", "") or ""):
+            return True
+        return bool(self.bidirectional_var.get()) != bool(getattr(self.app, "teleport_bidirectional", False))
+
+    def _on_esc(self, _event=None):
+        """Esc 出口：有未保存草稿先确认（默认否），否则走现有关闭出口；X 保持直接关闭。"""
+        if self._draft_dirty():
+            ok = ask_confirm(self.top, "确认关闭",
+                             "确定要关闭吗？关闭后会放弃所有已变更的设置。")
+            if not ok:
+                return
         self._close()
 
     def _close(self):
