@@ -7,21 +7,8 @@ F06：`_dispatch_post` 的失败列表必须被统一消费（累计计数 + 节
 """
 import threading
 
-import keysync.ui.dialogs as dialogs_module
 from keysync.engine import SyncEngine
 from keysync.ui.dialogs import KeySettingsDialog
-
-
-class FakeTop:
-    def __init__(self):
-        self.destroyed = False
-        self.released = False
-
-    def grab_release(self):
-        self.released = True
-
-    def destroy(self):
-        self.destroyed = True
 
 
 class FakeEngine:
@@ -38,7 +25,7 @@ class FakeApp:
     def __init__(self, ok, err):
         self.engine = FakeEngine()
         self.result = (ok, err)
-        self.key_dialog = None
+        self.settings_key_dialog = None
         self.applied = None
 
     def apply_key_settings(self, cfg):
@@ -46,22 +33,18 @@ class FakeApp:
         return self.result
 
     def _close_settings(self):
-        self.key_dialog = None
+        self.settings_key_dialog = None
 
 
 class FakeSaveDialog:
-    """复用 KeySettingsDialog 的真实 _save / _close 逻辑，其余用假对象。"""
+    """复用 KeySettingsDialog 的真实 _save 逻辑，其余用假对象。"""
 
     _save = KeySettingsDialog._save
     _stop_recording = KeySettingsDialog._stop_recording
-    _close = KeySettingsDialog._close
 
-    def __init__(self, embedded, ok, err):
-        self._embedded = embedded
+    def __init__(self, ok, err):
         self.app = FakeApp(ok, err)
         self.engine = self.app.engine
-        self.top = FakeTop()
-        self._closed = False
         self.recording_target = None
         self.status = []
         self.draft = {
@@ -79,43 +62,26 @@ class FakeSaveDialog:
 
 # ---------- F05：保存失败不得报成功 ----------
 
-def test_embedded_save_failure_shows_error_not_success():
-    dlg = FakeSaveDialog(embedded=True, ok=False, err="磁盘只读")
+def test_save_failure_shows_error_not_success():
+    dlg = FakeSaveDialog(ok=False,
+                         err="PermissionError: [Errno 13] Permission denied: 'keysync_config.json.tmp'")
     dlg._save()
     assert dlg.status and "保存失败" in dlg.status[-1]
-    assert "磁盘只读" in dlg.status[-1]
+    # 界面只显示归因短句，不暴露异常原文与临时文件路径
+    assert "拒绝访问" in dlg.status[-1]
+    assert "PermissionError" not in dlg.status[-1]
+    assert ".tmp" not in dlg.status[-1]
     assert not any("已保存并应用" in s for s in dlg.status)
 
 
-def test_embedded_save_success_reports_saved():
-    dlg = FakeSaveDialog(embedded=True, ok=True, err=None)
+def test_save_success_reports_saved():
+    dlg = FakeSaveDialog(ok=True, err=None)
     dlg._save()
     assert dlg.status[-1] == "键位已保存并应用"
 
 
-def test_standalone_save_failure_keeps_dialog_open(monkeypatch):
-    warnings = []
-    monkeypatch.setattr(dialogs_module.messagebox, "showwarning",
-                        lambda title, msg, **kw: warnings.append((title, msg)))
-    dlg = FakeSaveDialog(embedded=False, ok=False, err="权限不足")
-    dlg.app.key_dialog = dlg
-    dlg._save()
-    assert warnings and "保存失败" in warnings[0][1]
-    assert dlg._closed is False  # 弹窗保留，便于重试
-    assert dlg.top.destroyed is False
-
-
-def test_standalone_save_success_closes_dialog():
-    dlg = FakeSaveDialog(embedded=False, ok=True, err=None)
-    dlg.app.key_dialog = dlg
-    dlg._save()
-    assert dlg._closed is True
-    assert dlg.app.key_dialog is None
-    assert dlg.top.destroyed is True
-
-
 def test_save_passes_all_draft_fields_upstream():
-    dlg = FakeSaveDialog(embedded=True, ok=True, err=None)
+    dlg = FakeSaveDialog(ok=True, err=None)
     dlg._save()
     assert dlg.app.applied["hotkey_vk"] == 0x77
     assert "ground_macros" in dlg.app.applied

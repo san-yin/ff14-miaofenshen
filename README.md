@@ -7,7 +7,7 @@
 <p align="center">FF14 双开键鼠同步工具 · 前台零注入 · 原生鼠标同步 · 自动校准纠偏 · 跨图自动传送 · 自动同意邀请 · 跟随模式 · 定点留守 · 场地技能宏同步</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v2.8.2-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-v2.8.3-blue" alt="version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey" alt="platform">
 </p>
@@ -45,9 +45,9 @@
 
 ## 下载与运行
 
-1. 打开本仓库的 **Releases** 页面，下载最新版本压缩包：
-   - `狒狒猫分身-v2.8.2-win64.zip`（推荐，普通玩家使用；内含 exe、启动.cmd、使用说明.txt、LICENSE 四件；GitHub Releases 会自动剥除附件名中的中文，页面实际显示为 `-v2.8.2-win64.zip`，以页面为准）
-   - `狒狒猫分身-v2.8.2-source.zip`（源码/开发者，包含源码、图标资源、README、维护说明与 docs/；页面实际显示为 `-v2.8.2-source.zip`）
+1. 打开本仓库的 **Releases** 页面，下载最新版本压缩包（当前打包版本为 v2.8.3；GitHub Releases 页面尚未更新，玩家包见项目 `发布/` 目录）：
+   - `狒狒猫分身-v2.8.3-win64.zip`（推荐，普通玩家使用；内含 exe、启动.cmd、使用说明.txt、LICENSE 四件）
+   - `狒狒猫分身-v2.8.3-source.zip`（源码/开发者，包含源码、图标资源、README、维护说明与 docs/；待发布时生成）
 2. 解压到任意目录，双击 `狒狒猫分身.exe`（或 `启动.cmd`）。
 3. 程序会自动请求管理员权限，请点击“是”。
 4. 启动顺序建议：**先以管理员身份启动本程序，再登录游戏客户端**；多开场景先在游戏启动器勾选多开支持再启动游戏实例。
@@ -217,7 +217,7 @@ icon-final/            图标资源（ff14_keysync.ico 与多尺寸 PNG，含主
 维护说明.txt            维护入口：功能概述、软件原理、打包发布、测试验收、FAQ、文档约定
 docs/UI设计规范.md       UI 设计系统：token、共用组件、版面高度、状态与文案规范
 docs/AI维护接口.md       本机 AI 维护接口（--api 只读；--api-test 测试控制）：启动、鉴权、接口、安全边界
-docs/版本历史.md         完整版本历史（v1.0.0 → v2.8.2，最新在上）
+docs/版本历史.md         完整版本历史（v1.0.0 → v2.8.3，最新在上）
 docs/代码审查清单.md      提交/合并/发版前逐项对照（Windows API、ctypes、线程、测试、契约、PyInstaller）
 docs/真机验证模板.md      真机验收通用规则、单条记录模板与归档约定（不带版本号）
 AGENTS.md               AI 维护导航：按任务查表、硬约束、验证命令、文档与 Wiki 入口（AI 先读这里）

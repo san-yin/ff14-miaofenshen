@@ -5,6 +5,7 @@
 import atexit
 import ctypes
 import faulthandler
+import gc
 from tkinter import messagebox, ttk
 import os
 import queue
@@ -15,8 +16,8 @@ import time
 import tkinter as tk
 from datetime import datetime
 
-from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_F10, VK_G, app_dir, clear_window_layered_style, detect_dpi, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, guard_iconic_repaint_flash, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, suppress_iconic_repaint_flash, user32, vk_display_name
-from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_ui_scale, sanitize_whitelist, save_config
+from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_F10, VK_G, app_dir, clear_window_layered_style, detect_dpi, diag_log, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, fit_window_to_work_area, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, guard_iconic_repaint_flash, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, suppress_iconic_repaint_flash, user32, vk_display_name
+from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, describe_save_error, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_ui_scale, sanitize_whitelist, save_config
 from ..engine import SyncEngine
 from ..memory import AUTO_START_DELAY_MS
 from ..api import API_VERSION, LocalApiServer, filter_events
@@ -28,6 +29,20 @@ from .widgets import Card, Pill, ScrollFrame, Toggle, ask_confirm, bind_accordio
 
 _log_fp = None
 _mutex_handle = None
+# 循环 GC 由 Tk 主线程按此间隔回收（见 _throttle_automatic_gc 的说明）
+GC_COLLECT_INTERVAL_MS = 5000
+
+
+def _throttle_automatic_gc():
+    """关闭自动循环 GC，改由 Tk 主线程定时回收。
+
+    tkinter 变量析构会调用 Tcl，而 Tcl 调用要等 Tk 主线程服务；若循环 GC 落在引擎工作线程里，
+    工作线程可能正持有 engine.lock，主线程又在等这把锁 → 互等死锁（切界面缩放时已实测复现）。
+    关掉自动回收后，循环垃圾只会在主线程的 gc.collect() 里析构。
+    """
+    gc.disable()
+
+
 class App:
     def __init__(self, api=False, api_test=False):
         self._api_enabled = bool(api) or bool(api_test)
@@ -36,6 +51,9 @@ class App:
         self.root = tk.Tk()
         # 创建后立即隐藏，确保构建界面与布局适配过程完全不可见
         self.root.withdraw()
+        # 循环 GC 限定在 Tk 主线程，避免工作线程析构 tkinter 变量时与引擎锁互等死锁
+        _throttle_automatic_gc()
+        self.root.after(GC_COLLECT_INTERVAL_MS, self._collect_gc)
         # 首次映射后外层窗口句柄才确定，届时再安装最小化/恢复防黑块保护
         self.root.bind("<Map>", self._on_root_map_guard, add="+")
         try:
@@ -133,7 +151,6 @@ class App:
             self.auto_accept_party_default, self.auto_accept_teleport_default,
             self.auto_accept_local_only_default)
 
-        self.key_dialog = None
         self.teleport_dialog = None
         self._guide_modal = None
         self.win_vars = {}
@@ -407,8 +424,8 @@ class App:
         if abs(new_scale - get_ui_scale()) < 1e-6:
             return
         try:
-            if self.key_dialog is not None:
-                self.key_dialog._on_cancel()
+            # 缩放会重建主界面：先关掉设置窗口（含内嵌键位面板的录制态），避免旧缩放残留
+            self._close_settings()
         except Exception:
             pass
         set_scale_state(ui_scale=new_scale)
@@ -440,6 +457,8 @@ class App:
         self._compact_mode = False
         self._compact_labels = []
         self._pill_sig = None
+        # 重建后小节卡片是全新的，排版缓存必须复位，否则 _layout_sections() 会提前返回、卡片不再挂载
+        self._sections_wide = None
         self._build_ui()
         self._refresh_pill()
         self._update_toggle_ui()
@@ -450,6 +469,17 @@ class App:
         except Exception:
             pass
         self._fit_window_height()
+
+    def _collect_gc(self):
+        """在 Tk 主线程做循环回收；tkinter 变量析构必须留在主线程，不能落到引擎线程。"""
+        try:
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            self.root.after(GC_COLLECT_INTERVAL_MS, self._collect_gc)
+        except Exception:
+            pass
 
     def _fit_window_height(self):
         try:
@@ -787,6 +817,10 @@ class App:
                 bg=UI_CARD, fg=UI_WARN, font=(UI_FONT, 9), justify="left", anchor="w")
             warn_lbl.pack(anchor="w", pady=(scale_px(4), 0))
             bind_wraplength(warn_lbl, left, margin=4)
+        # 同步开启但有效目标不足 2 个时的降级提示：只在需要时显示，不改开关状态
+        self.sync_hint_lbl = tk.Label(
+            left, text="", bg=UI_CARD, fg=UI_WARN, font=(UI_FONT, 9), justify="left", anchor="w")
+        self._sync_hint_text = ""
 
         # ---------- 核心操作区（固定） ----------
         self.act_card = Card(fixed, padx=16, pady=10)
@@ -1280,6 +1314,37 @@ class App:
         else:
             set_pill(self.status_pill, "neutral", "未开启")
 
+    def _refresh_sync_hint(self):
+        """同步已开启但有效目标不足 2 个时提示降级；只改提示文字，不动开关状态。"""
+        lbl = getattr(self, "sync_hint_lbl", None)
+        if lbl is None:
+            return
+        text = ""
+        try:
+            if self.engine.enabled:
+                with self.engine.lock:
+                    targets = [h for h in list(self.engine.targets) if user32.IsWindow(h)]
+                count = len(targets)
+                if count == 0:
+                    text = "同步已开启，但当前没有有效的目标窗口（客户端重登或切角色后会自行恢复）"
+                elif count < 2:
+                    text = "同步已开启，当前仅 1 个目标窗口（至少需要 2 个；客户端重登或切角色后会自行恢复）"
+        except Exception:
+            return
+        if text == self._sync_hint_text:
+            return
+        self._sync_hint_text = text
+        try:
+            if text:
+                lbl.configure(text=text)
+                if not lbl.winfo_manager():
+                    lbl.pack(anchor="w", pady=(scale_px(4), 0))
+                    bind_wraplength(lbl, self._hdr_left, margin=4)
+            elif lbl.winfo_manager():
+                lbl.pack_forget()
+        except Exception:
+            pass
+
     def _update_toggle_ui(self):
         e = self.engine
         try:
@@ -1567,7 +1632,15 @@ class App:
         self.settings_bodies["feature"] = feature_body
         self.settings_bodies["keysync"] = key_body
 
-        self._build_feature_settings(feature_body)
+        # 功能页内容在小工作区下会超一屏：套滚动容器（与键位页一致），滚轮绑在窗口层
+        self.settings_feature_scroll = ScrollFrame(feature_body, bg=UI_BG, autohide_vbar=True)
+        self.settings_feature_scroll.pack(fill="both", expand=True)
+        try:
+            top.bind("<MouseWheel>", self.settings_feature_scroll.handle_wheel, add="+")
+        except Exception:
+            pass
+
+        self._build_feature_settings(self.settings_feature_scroll.body)
         self.settings_key_dialog = KeySettingsDialog(self, "basic", container=key_body, top=top)
 
         try:
@@ -1585,6 +1658,8 @@ class App:
             top.minsize(min(scale_px(560), w), min(scale_px(420), h))
         except Exception:
             top.geometry("760x700")
+        # geometry() 只算客户区，按真实外框再校正一次，避免底部/顶部超出工作区
+        fit_window_to_work_area(top)
 
         self._switch_settings_tab(tab)
         if tab == "keysync" and key_tab:
@@ -1780,18 +1855,6 @@ class App:
                                          justify="left", anchor="w")
         bind_wraplength(self.invite_state_lbl, cbody, margin=8)
         self._sync_optional_status_label(self.invite_state_lbl, self.invite_status_var)
-
-    def _open_key_settings(self, tab="basic"):
-        if self.key_dialog is not None:
-            try:
-                self.key_dialog.top.lift()
-                self.key_dialog._switch_tab(tab)
-                self.key_dialog.top.focus_force()
-            except Exception:
-                self.key_dialog = None
-            if self.key_dialog is not None:
-                return
-        self.key_dialog = KeySettingsDialog(self, tab)
 
     def apply_key_settings(self, cfg):
         self.hotkey_mods = int(cfg["hotkey_mods"])
@@ -2104,8 +2167,8 @@ class App:
         return result
 
     def _route_hotkey_event(self, ev):
-        """把录制事件派发给当前活动的键位面板：内嵌（设置窗口）优先，其次独立弹窗。"""
-        dlg = getattr(self, "settings_key_dialog", None) or getattr(self, "key_dialog", None)
+        """把录制事件派发给设置窗口内的键位面板。"""
+        dlg = getattr(self, "settings_key_dialog", None)
         if dlg is None:
             return
         try:
@@ -2175,6 +2238,10 @@ class App:
             self._refresh_pill()
         except Exception:
             pass
+        try:
+            self._refresh_sync_hint()
+        except Exception:
+            pass
         self.root.after(40, self._poll_events)
 
     # ---------- 同步开关 ----------
@@ -2230,7 +2297,8 @@ class App:
             "ui_scale": float(get_ui_scale()),
         })
         if not ok:
-            text = "配置保存失败：%s（当前设置仅在本次运行有效，请检查程序目录是否可写）" % err
+            diag_log("配置保存失败（原始错误）：%s" % err)
+            text = "配置保存失败：%s（当前设置仅在本次运行有效）" % describe_save_error(err)
             if text != getattr(self, "_last_save_error", None):
                 self._last_save_error = text
                 try:
@@ -2360,7 +2428,6 @@ class App:
         self._stop_api_if_needed()
         try:
             # F14：退出走统一关闭入口，结束内嵌键位面板的录制态并销毁设置窗口。
-            # （原实现只 cancel 恒为 None 的 key_dialog，_open_key_settings 已无调用方。）
             self._close_settings()
         except Exception:
             pass

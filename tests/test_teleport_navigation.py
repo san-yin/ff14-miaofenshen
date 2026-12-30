@@ -424,7 +424,21 @@ def test_tick_blocks_when_live_teleport_list_missing_without_config_fallback(mon
     at._mismatch[202] = ((12, 129, 15, 134, "小号"), engmod.time.perf_counter() - 5.0)
     at._tick()
     assert runs == []
-    assert "无法读取被传送角色实时传送列表" in eng.teleport_status
+    assert "无法读取被传送角色传送列表" in eng.teleport_status
+    assert eng._teleport_hold == set()
+
+
+def test_tick_hints_open_teleport_menu_when_live_list_empty(monkeypatch):
+    eng, at, runs = _make_tick_tp(monkeypatch, {
+        101: _tick_snap("大号", 12, 129),
+        202: _tick_snap("小号", 15, 134),
+    }, entries={202: []})
+    at._mismatch[202] = ((12, 129, 15, 134, "小号"), engmod.time.perf_counter() - 5.0)
+    at._tick()
+    assert runs == []
+    # 读取成功但列表为空：提示角色打开一次传送菜单，仍然不自动按键
+    assert "打开一次传送菜单" in eng.teleport_status
+    assert "无法读取" not in eng.teleport_status
     assert eng._teleport_hold == set()
 
 
@@ -439,7 +453,7 @@ def test_tick_blocks_housing_teleport_when_live_list_missing(monkeypatch):
     at._mismatch[202] = (("house", (641, 28, 31), "小号"), engmod.time.perf_counter() - 5.0)
     at._tick()
     assert runs == []
-    assert "无法读取被传送角色实时传送列表" in eng.teleport_status
+    assert "无法读取被传送角色传送列表" in eng.teleport_status
     assert eng._teleport_hold == set()
 
 

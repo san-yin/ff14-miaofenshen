@@ -3,7 +3,7 @@
 单实例 mutex 句柄归还、日志句柄 flush / close 收尾。
 
 全部用假对象，不创建 Tk 窗口、不装钩子、不做注入。
-覆盖：_on_close 走 _close_settings（不再是恒为 None 的 key_dialog）；
+覆盖：_on_close 走 _close_settings；
 _close_settings 确实结束录制并销毁设置窗口；_close_settings 抛错时仍会 engine.stop()；
 SyncEngine.stop() 清空 _capture_target / _capture_up_vk；
 _close_mutex_handle 幂等且不关空句柄、main() 两个启动分支都归还 mutex；
@@ -44,7 +44,6 @@ class FakeCloseApp:
 
     def __init__(self):
         self.order = []
-        self.key_dialog = None
         self.teleport_dialog = None
         self.settings_top = None
         self.settings_key_dialog = None

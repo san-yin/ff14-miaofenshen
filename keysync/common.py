@@ -84,7 +84,7 @@ def clear_window_layered_style(win):
 
 # -------------------- 程序信息 --------------------
 APP_NAME = "狒狒猫分身"
-APP_VERSION = "v2.8.2"
+APP_VERSION = "v2.8.3"
 APP_AUTHORS = "三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐"
 APP_LICENSE = "MIT License"
 
@@ -694,6 +694,55 @@ def get_work_area():
     except Exception:
         pass
     return get_virtual_screen_rect()
+
+
+def fit_window_to_work_area(win, margin=0):
+    """按真实外框（含标题栏与边框）把窗口收进工作区：先按需压缩尺寸，再平移；返回是否调整过。
+
+    Tk 的 geometry() 宽高只算客户区，居中时容易让外框超出工作区（小屏/高分屏更明显），
+    这里用 GetWindowRect 取外框后校正。
+    """
+    adjusted = False
+    try:
+        wa = get_work_area()
+        if not wa:
+            return False
+        win.update_idletasks()
+        wa_x, wa_y, wa_r, wa_b = wa
+        avail_w = max(200, (wa_r - wa_x) - 2 * margin)
+        avail_h = max(150, (wa_b - wa_y) - 2 * margin)
+        hwnd = int(win.wm_frame(), 16)
+        for _ in range(2):
+            outer = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(outer)):
+                return adjusted
+            cw, ch = int(win.winfo_width()), int(win.winfo_height())
+            extra_w = max(0, (outer.right - outer.left) - cw)
+            extra_h = max(0, (outer.bottom - outer.top) - ch)
+            new_w = min(cw, max(200, avail_w - extra_w))
+            new_h = min(ch, max(150, avail_h - extra_h))
+            if new_w != cw or new_h != ch:
+                win.geometry("%dx%d" % (new_w, new_h))
+                win.update_idletasks()
+                adjusted = True
+                continue
+            dx = dy = 0
+            if outer.left < wa_x + margin:
+                dx = (wa_x + margin) - outer.left
+            elif outer.right > wa_r - margin:
+                dx = (wa_r - margin) - outer.right
+            if outer.top < wa_y + margin:
+                dy = (wa_y + margin) - outer.top
+            elif outer.bottom > wa_b - margin:
+                dy = (wa_b - margin) - outer.bottom
+            if not dx and not dy:
+                return adjusted
+            win.geometry("+%d+%d" % (int(win.winfo_x() + dx), int(win.winfo_y() + dy)))
+            win.update_idletasks()
+            return True
+    except Exception:
+        return adjusted
+    return adjusted
 
 
 def clip_confined(clip, work):

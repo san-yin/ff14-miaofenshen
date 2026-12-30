@@ -75,6 +75,21 @@ def test_config_load_disables_park_when_conflicting_with_teleport_toggle(tmp_pat
     assert any("自动停用定点留守" in s for s in issues)
 
 
+def test_config_load_reports_park_conflict_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(config_module, "app_dir", lambda: str(tmp_path))
+    data = config_module.default_config()
+    data["park_hotkey_mods"], data["park_hotkey_vk"] = 0, VK_F10
+    data["teleport_toggle_hotkey_mods"], data["teleport_toggle_hotkey_vk"] = 0, VK_F10
+    (tmp_path / "keysync_config.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    _cfg, issues = config_module.load_config_with_issues()
+    conflict = [s for s in issues if "键位冲突" in s]
+    # 同一对键位只合并成一条，保留“已自动停用定点留守”，不再反向重复报“已被占用”
+    assert len(conflict) == 1
+    assert "自动停用定点留守" in conflict[0]
+    assert not any("已被“定点留守”占用" in s for s in issues)
+
+
 # ---------- 键位面板层 ----------
 
 class FakeDraftDialog:

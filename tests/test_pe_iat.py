@@ -115,3 +115,19 @@ def test_truncation_never_leaks_raw_struct_error(tmp_path):
         except inject.PeFormatError:
             continue
         assert isinstance(out, dict)
+
+
+def test_get_cursor_pos_stub_layout():
+    """GetCursorPos 替换桩：带隔离标志与固定坐标，隔离关闭时跳回原函数。"""
+    flag = 0x1234567890
+    orig = 0x7FF8ABCD0000
+    code = inject.build_get_cursor_pos_stub(flag, orig)
+    assert code.startswith(b"\x48\xB8" + struct.pack("<Q", flag))
+    assert b"\x83\x38\x00" in code              # cmp dword ptr [rax], 0
+    assert b"\x74\x1B" in code                  # je 跳过固定坐标分支，直接回原函数
+    assert b"\x48\x85\xC9" in code              # test rcx, rcx（lpPoint 为空时不写入）
+    assert b"\x74\x13" in code                  # jz 返回 FALSE
+    assert b"\xC7\x01\x00\x00\x00\x00" in code  # mov dword ptr [rcx], 0
+    assert b"\xC7\x41\x04\x00\x00\x00\x00" in code  # mov dword ptr [rcx+4], 0
+    assert code.endswith(b"\x48\xB8" + struct.pack("<Q", orig) + b"\xFF\xE0")
+    assert len(code) == 54
