@@ -18,3 +18,6 @@ dist/
 
 # 可执行文件通过 GitHub Releases 分发，不提交进源码仓库
 *.exe
+
+# 本机自用的开发启动壳（不入库；开发时直接 pythonw ffxiv_keysync.py 亦可）
+启动开发版.cmd
