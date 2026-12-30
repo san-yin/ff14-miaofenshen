@@ -252,9 +252,19 @@ class _FakeEngine:
         self.auto_accept_party_invite = True
         self.auto_accept_teleport_invite = True
         self.auto_accept_teleport_local_only = False
+        self._auto_delay_epoch = 0
         self.invite_status = ""
         self.events = queue.Queue()
         self.logs = []
+
+    def auto_delay_for_action(self):
+        return 0.0
+
+    def begin_cursor_guard(self, hwnd, owner):
+        return True
+
+    def end_cursor_guard(self, hwnd, owner):
+        return False
 
     def log(self, msg):
         self.logs.append(msg)

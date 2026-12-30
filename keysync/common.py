@@ -84,7 +84,7 @@ def clear_window_layered_style(win):
 
 # -------------------- 程序信息 --------------------
 APP_NAME = "狒狒猫分身"
-APP_VERSION = "v2.8.3"
+APP_VERSION = "v2.8.4"
 APP_AUTHORS = "三音 & Trae AI & DeepSeek 大肥鱼 & 千问大小姐"
 APP_LICENSE = "MIT License"
 

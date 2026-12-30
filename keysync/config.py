@@ -5,6 +5,7 @@
 import json
 import math
 import os
+import random
 
 from .common import DEFAULT_GROUND_PLACEHOLDER, DEFAULT_MOVE_KEYS, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, UI_SCALE_OPTIONS, VK_ESCAPE, VK_F10, VK_F12, VK_F9, VK_G, VK_SPACE, _valid_hotkey, app_dir, format_binding, hotkey_mod_bit, normalize_wl_entry
 
@@ -32,6 +33,13 @@ def default_config():
         "calib_enabled": True,
         "calib_strategy": "hybrid",
         "calib_deviation": 3.0,
+        "calib_camera_enabled": True,
+        "calib_camera_yaw_trigger_deg": 15.0,
+        "calib_camera_yaw_dead_deg": 5.0,
+        "calib_camera_pitch_trigger_deg": 20.0,
+        "calib_camera_pitch_dead_deg": 7.0,
+        "calib_camera_dist_trigger_pct": 35.0,
+        "calib_camera_dist_dead_pct": 12.0,
         "auto_start_sync": False,
         "teleport_auto": False,
         "teleport_mods": 0,
@@ -45,6 +53,12 @@ def default_config():
         "auto_accept_party_invite": True,
         "auto_accept_teleport_invite": True,
         "auto_accept_teleport_local_only": False,
+        "auto_confirm_enter_duty": False,
+        "auto_leave_duty": False,
+        "leave_duty_menu_mods": 0,
+        "leave_duty_menu_vk": 0x55,  # 默认 U：游戏默认“任务搜索器/任务菜单”键
+        "auto_action_delay_mode": "immediate",
+        "auto_action_delay_seconds": 3,
     }
 
 
@@ -67,6 +81,82 @@ def sanitize_calib_deviation(value):
     if v < 1.5 or v > 10.0:
         return CALIB_DEFAULT_DEVIATION
     return round(v, 2)
+
+
+# 自动应答（同意邀请 / 确认进入副本 / 自动退本）共用的延迟执行模式：
+# immediate=立即（默认）；fixed=固定等待 N 秒；random=每次新事件随机 1~10 秒。
+AUTO_DELAY_MODES = ("immediate", "fixed", "random")
+AUTO_DELAY_MODES_LABELS = {"immediate": "立即执行", "fixed": "固定等待", "random": "随机等待"}
+AUTO_DELAY_LABEL_TO_MODE = {v: k for k, v in AUTO_DELAY_MODES_LABELS.items()}
+AUTO_DELAY_DEFAULT_SECONDS = 3
+AUTO_DELAY_MIN_SECONDS = 1
+AUTO_DELAY_MAX_SECONDS = 10
+
+
+def sanitize_auto_delay_mode(value):
+    """延迟模式：非法值一律回落到立即执行，旧配置没有该键时也走这里。"""
+    return value if value in AUTO_DELAY_MODES else "immediate"
+
+
+def sanitize_auto_delay_seconds(value):
+    """延迟秒数：只接受 1~10 的整数（无小数点），非法/越界回落默认值。"""
+    try:
+        v = int(round(float(value)))
+    except (TypeError, ValueError):
+        return AUTO_DELAY_DEFAULT_SECONDS
+    if v < AUTO_DELAY_MIN_SECONDS or v > AUTO_DELAY_MAX_SECONDS:
+        return AUTO_DELAY_DEFAULT_SECONDS
+    return v
+
+
+def auto_delay_seconds_for(mode, seconds, rng=None):
+    """按当前模式算出本次事件需要等待的秒数：立即=0；固定=配置整数；随机=1~10 抽一次。"""
+    m = sanitize_auto_delay_mode(mode)
+    if m == "immediate":
+        return 0.0
+    if m == "fixed":
+        return float(sanitize_auto_delay_seconds(seconds))
+    rng = rng or random
+    return float(rng.randint(AUTO_DELAY_MIN_SECONDS, AUTO_DELAY_MAX_SECONDS))
+
+
+# 镜头/相机距离校准：阈值单位分别为“度”和“百分比”，触发阈值必须大于结束死区。
+# 这些键只作为内部默认值/兼容位，不暴露到界面（稳定版按实测合理值直接生效）。
+CALIB_CAMERA_LIMITS = {
+    "calib_camera_yaw_trigger_deg": (15.0, 2.0, 60.0),
+    "calib_camera_yaw_dead_deg": (5.0, 0.5, 54.0),
+    "calib_camera_pitch_trigger_deg": (20.0, 3.0, 80.0),
+    "calib_camera_pitch_dead_deg": (7.0, 0.5, 72.0),
+    "calib_camera_dist_trigger_pct": (35.0, 3.0, 100.0),
+    "calib_camera_dist_dead_pct": (12.0, 1.0, 90.0),
+}
+CALIB_CAMERA_PAIRS = (
+    ("calib_camera_yaw_trigger_deg", "calib_camera_yaw_dead_deg"),
+    ("calib_camera_pitch_trigger_deg", "calib_camera_pitch_dead_deg"),
+    ("calib_camera_dist_trigger_pct", "calib_camera_dist_dead_pct"),
+)
+
+
+def sanitize_calib_camera_value(key, value):
+    """单个镜头校准阈值：非法值回落到该键默认值，返回 (值, 是否合法)。"""
+    default, lo, hi = CALIB_CAMERA_LIMITS[key]
+    try:
+        v = float(value)
+    except Exception:
+        return default, False
+    if not math.isfinite(v) or v < lo or v > hi:
+        return default, False
+    return round(v, 2), True
+
+
+def sanitize_calib_camera_pair(trigger_key, dead_key, trigger, dead):
+    """触发阈值与结束死区成对校验：死区必须明显小于触发阈值，否则按默认比例回退。"""
+    t, t_ok = sanitize_calib_camera_value(trigger_key, trigger)
+    d, d_ok = sanitize_calib_camera_value(dead_key, dead)
+    if d >= t:
+        d = round(t * 0.5, 2)
+        d_ok = False
+    return t, d, (t_ok and d_ok)
 
 
 def sanitize_whitelist(values):
@@ -284,6 +374,30 @@ AETHERITE_CATALOG = [
 ]
 AETHERITE_BY_ID = {item[1]: item for item in AETHERITE_CATALOG}
 AETHERITE_MAP_IDS = {item[5] for item in AETHERITE_CATALOG}
+# 开阔地图（主城/野外）territory 集合：以太之光目录覆盖的地区。
+# 不在集合内的 territory（副本/室内/特殊场景）按“受限空间”处理——相机距离更容易被地形压近，
+# 距离校准用更严格的阈值。零维护：新增副本不需要更新任何表。
+OPEN_WORLD_TERRITORIES = frozenset(item[6] for item in AETHERITE_CATALOG)
+
+
+def is_open_world_territory(territory):
+    """territory 是否属于开阔地图；读不到或不在目录内一律按受限空间处理。"""
+    try:
+        return int(territory) in OPEN_WORLD_TERRITORIES
+    except (TypeError, ValueError):
+        return False
+
+
+def is_duty_territory(territory):
+    """是否副本区域：既不是开阔地图，也不是住宅区（住宅区虽受限，但仍允许自动传送/校准）。"""
+    try:
+        t = int(territory)
+    except (TypeError, ValueError):
+        return False
+    if not t:
+        return False
+    return t not in OPEN_WORLD_TERRITORIES and t not in HOUSING_TERRITORY_WARDS
+
 
 # 四大主城各只有一座可传送的以太之光，另一侧街区没有（海都上层甲板、森都旧街、沙都来生回廊、伊修加德砥柱层）。
 # 同城街区回退表：无以太之光的 MapId -> 同城有以太之光的 MapId，自动传送改为传到后者。
@@ -879,7 +993,7 @@ def format_ground_slot_brief(idx, slot):
         normalize_ground_placeholder(slot.get("placeholder", DEFAULT_GROUND_PLACEHOLDER)), mode)
 
 
-HOTKEY_BINDING_KEYS = ("toggle", "follow", "park", "macro", "teleport_toggle", "teleport")
+HOTKEY_BINDING_KEYS = ("toggle", "follow", "park", "macro", "teleport_toggle", "teleport", "leave_menu")
 
 BINDING_KEY_NAMES = {
     "toggle": "开始/停止同步",
@@ -888,6 +1002,7 @@ BINDING_KEY_NAMES = {
     "macro": "跟随宏键",
     "teleport_toggle": "自动过图",
     "teleport": "传送菜单键",
+    "leave_menu": "任务菜单键",
 }
 
 
@@ -1017,11 +1132,20 @@ def load_config_with_issues():
         for key in ("auto_resume", "calib_enabled", "auto_start_sync",
                     "teleport_auto", "teleport_bidirectional",
                     "auto_accept_party_invite", "auto_accept_teleport_invite",
-                    "auto_accept_teleport_local_only"):
+                    "auto_accept_teleport_local_only", "calib_camera_enabled",
+                    "auto_confirm_enter_duty", "auto_leave_duty"):
             if isinstance(d.get(key), bool):
                 cfg[key] = d[key]
             elif key in d:
                 issues.append("警告：配置项 %s 类型错误，已使用默认值" % key)
+        for key, sanitize in (("auto_action_delay_mode", sanitize_auto_delay_mode),
+                              ("auto_action_delay_seconds", sanitize_auto_delay_seconds)):
+            if key not in d:
+                continue
+            raw = d.get(key)
+            cfg[key] = sanitize(raw)
+            if cfg[key] != raw:
+                issues.append("警告：配置项 %s 的值无效，已回退默认值" % key)
         gm = d.get("ground_macros", [])
         if isinstance(gm, list):
             cfg["ground_macros"] = sanitize_ground_macros(gm)
@@ -1033,6 +1157,17 @@ def load_config_with_issues():
             cfg["calib_strategy"] = normalize_calib_strategy(d.get("calib_strategy"))
         if "calib_deviation" in d:
             cfg["calib_deviation"] = sanitize_calib_deviation(d.get("calib_deviation"))
+        # 镜头/相机距离校准阈值：触发阈值与死区成对校验，坏值只回退自身并提示
+        for t_key, d_key in CALIB_CAMERA_PAIRS:
+            if t_key not in d and d_key not in d:
+                continue
+            t, dead, ok = sanitize_calib_camera_pair(
+                t_key, d_key, d.get(t_key, CALIB_CAMERA_LIMITS[t_key][0]),
+                d.get(d_key, CALIB_CAMERA_LIMITS[d_key][0]))
+            cfg[t_key], cfg[d_key] = t, dead
+            if not ok:
+                issues.append("警告：配置项 %s / %s 的值无效或死区不小于触发阈值，已回退默认值"
+                              % (t_key, d_key))
         try:
             tp_mods = int(d.get("teleport_mods", 0) or 0)
             tp_vk = int(d.get("teleport_vk", 0) or 0)
@@ -1043,6 +1178,17 @@ def load_config_with_issues():
             cfg["teleport_mods"], cfg["teleport_vk"] = tp_mods, tp_vk
         else:
             issues.append("警告：配置项 teleport_mods / teleport_vk 的值无效，已回退默认值")
+        # 自动退本的任务菜单键（默认 U）：0 表示未设置，自动退本会跳过并在状态行提示
+        try:
+            ld_mods = int(d.get("leave_duty_menu_mods", 0) or 0)
+            ld_vk = int(d.get("leave_duty_menu_vk", 0x55) or 0)
+        except (TypeError, ValueError, OverflowError):
+            ld_mods, ld_vk = 0, 0x55
+            issues.append("警告：配置项 leave_duty_menu_mods / leave_duty_menu_vk 格式错误，已回退默认值")
+        if not ld_vk or _valid_hotkey(ld_mods, ld_vk):
+            cfg["leave_duty_menu_mods"], cfg["leave_duty_menu_vk"] = ld_mods, ld_vk
+        else:
+            issues.append("警告：配置项 leave_duty_menu_mods / leave_duty_menu_vk 的值无效，已回退默认值")
         if isinstance(d.get("teleport_unlocked"), list):
             cfg["teleport_unlocked"] = sanitize_teleport_unlocked(d.get("teleport_unlocked"))
         if isinstance(d.get("teleport_housing"), list):

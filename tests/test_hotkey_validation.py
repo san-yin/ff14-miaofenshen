@@ -101,6 +101,7 @@ class FakeDraftDialog:
         self.draft = {
             "toggle": [0, 0x77], "follow": [0, 0], "park": [0, VK_G],
             "macro": [0, 0x7B], "teleport_toggle": [0, VK_F10], "teleport": [2, 0x5A],
+            "leave_menu": [0, 0x55],
             "wl": [], "move": [], "ground": [],
         }
 

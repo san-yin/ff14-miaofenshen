@@ -79,8 +79,11 @@ def _fake_stop_engine():
     eng.lock = threading.RLock()
     eng._running = True
     eng.invite_accepter = None
+    eng.duty_helper = None
     eng.auto_teleporter = None
     eng.calibrator = None
+    eng.camera_calibrator = None
+    eng._camera_hold = set()
     eng._teleport_hold = {}
     eng.set_enabled = lambda enabled: None
     eng._stop_raw_listener = lambda: None

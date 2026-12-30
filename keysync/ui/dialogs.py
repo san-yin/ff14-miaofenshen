@@ -51,6 +51,7 @@ class KeySettingsDialog:
         ("macro", "跟随宏键", "先在游戏里用小号建宏并绑定按键，点「复制宏」可直接粘贴；再把这里录制为与游戏内宏相同的按键（主号不要绑该宏）。"),
         ("teleport_toggle", "自动过图", "按此键开/关跨图自动传送（默认 F10）。"),
         ("teleport", "传送菜单键", "先在游戏里把通用技能「传送」拖到小号热键栏并绑定一个按键，再在这里录制相同按键；跨图自动传送时用它打开小号传送界面。"),
+        ("leave_menu", "任务菜单键", "副本内自动退本时用它打开任务菜单（默认 U，游戏默认的任务搜索器键）。同步会把大号的同一按键镜像给小号，所以通常保持默认即可；游戏里改过这个键时在这里录制成一样。"),
     ]
 
     # 底部状态行文案（K03）：基础/放行/移动三页共用空闲默认；反馈短暂显示后回落。
@@ -69,6 +70,8 @@ class KeySettingsDialog:
             "teleport_toggle": [getattr(app, "teleport_toggle_hotkey_mods", 0),
                                 getattr(app, "teleport_toggle_hotkey_vk", VK_F10)],
             "teleport": [getattr(app, "teleport_mods", 0), getattr(app, "teleport_vk", 0)],
+            "leave_menu": [getattr(app, "leave_duty_menu_mods", 0),
+                           getattr(app, "leave_duty_menu_vk", 0x55)],
             "wl": self._pad_wl(app.follow_whitelist),
             "move": self._pad_move(app.move_keys),
             "ground": self._pad_ground(app.ground_macros),
@@ -809,6 +812,7 @@ class KeySettingsDialog:
         self.draft["teleport_toggle"] = [dc.get("teleport_toggle_hotkey_mods", 0),
                                         dc.get("teleport_toggle_hotkey_vk", VK_F10)]
         self.draft["teleport"] = [dc.get("teleport_mods", 0), dc.get("teleport_vk", 0)]
+        self.draft["leave_menu"] = [dc.get("leave_duty_menu_mods", 0), dc.get("leave_duty_menu_vk", 0x55)]
         self.draft["wl"] = self._pad_wl(dc.get("follow_whitelist", []))
         self.draft["move"] = self._pad_move(dc.get("move_keys", DEFAULT_MOVE_KEYS))
         self.draft["ground"] = self._pad_ground(dc.get("ground_macros", []))
@@ -830,6 +834,8 @@ class KeySettingsDialog:
             "teleport_toggle_hotkey_mods": self.draft["teleport_toggle"][0],
             "teleport_toggle_hotkey_vk": self.draft["teleport_toggle"][1],
             "teleport_mods": self.draft["teleport"][0], "teleport_vk": self.draft["teleport"][1],
+            "leave_duty_menu_mods": self.draft["leave_menu"][0],
+            "leave_duty_menu_vk": self.draft["leave_menu"][1],
             "follow_whitelist": sanitize_whitelist(self.draft["wl"]),
             "move_keys": sanitize_move_keys(self.draft["move"]),
             "ground_macros": sanitize_ground_macros(self.draft["ground"]),

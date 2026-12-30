@@ -50,6 +50,7 @@ class FakeSaveDialog:
         self.draft = {
             "toggle": [0, 0x77], "follow": [0, 0], "park": [0, 0x47],
             "macro": [0, 0x7B], "teleport_toggle": [2, 0x47], "teleport": [2, 0x5A],
+            "leave_menu": [0, 0x55],
             "wl": [], "move": [], "ground": [],
         }
 
