@@ -99,6 +99,8 @@ PARTY_INVITE_PREFIX = "确定要加入"
 PARTY_INVITE_SUFFIXES = ("的小队吗？", "的小队吗?")
 TELEPORT_INVITE_PREFIX = "要接受前往"
 TELEPORT_INVITE_SUFFIXES = ("的传送邀请吗？", "的传送邀请吗?")
+# “进入副本”确认窗：任务搜索器匹配成功后的参加确认，文本是副本名（非固定句式），只能按界面名+可见性识别
+ADDON_CONTENTS_FINDER_CONFIRM_NAME = "ContentsFinderConfirm"
 # Character + 0x1A0 处是 CharacterData：Health +0x0C / MaxHealth +0x10 / Flags +0x34（bit1 = InCombat）
 OFF_CHARACTER_HP = 0x1AC
 OFF_CHARACTER_MAX_HP = 0x1B0
@@ -135,6 +137,49 @@ CALIB_TRAIL_MAX_AGE = 25.0  # 轨迹保留时长（秒）
 CALIB_CONNECT_BACKOFF = 15.0  # 特征码/进程连接失败后的重试间隔（秒）
 CALIB_READ_BACKOFF = 3.0      # 读取快照失败后的重连间隔（秒）
 CALIB_SWITCH_GRACE = 0.8      # 切换主号后的稳定期（秒），期间不接管旧主号
+# 镜头/相机距离自动校准（真机只读实测：俯仰 -1.4835~+0.7854 rad，距离 1.5~20.0，每格滚轮 0.75）
+CAMERA_TICK = 0.05
+CAMERA_PITCH_MIN = -1.4835
+CAMERA_PITCH_MAX = 0.7854
+CAMERA_DIST_MIN = 1.5
+CAMERA_DIST_MAX = 20.0
+CAMERA_DIST_STEP = 0.75
+CAMERA_GAIN_H = 0.00193        # 每像素水平转角（rad/px）
+CAMERA_GAIN_V = 0.00209        # 每像素俯仰转角（rad/px）
+CAMERA_STEADY = 0.30           # 主号视角需安静多久（右键松开且无转角）才允许视角校准（秒）
+CAMERA_STEADY_EPS = 0.004      # 视角静止判定：单次采样角变化上限
+CAMERA_CONFIRM = 1.0           # 偏差持续多久才确认触发（秒）
+CAMERA_STEP_MAX_RAD = 0.6      # 单轮最大修正角（约 34°）：大偏差（换图/刚复活）也能在超时内收敛
+CAMERA_WHEEL_MAX_STEP = 30     # 单轮最多滚轮格数（含倍率余量，防止一次补太猛）
+CAMERA_DIST_WHEEL_GAIN = 5.0   # 距离修正倍率：理论格数 × 该倍率（游戏对注入滚轮响应偏小时需要放大）
+CAMERA_DIST_GAIN_MIN = 1.0     # 过冲自适应下调后的最低倍率
+CAMERA_HOLD_SEC = 0.18         # 单轮按住右键的时长（秒）
+CAMERA_ALIGN_TIMEOUT = 2.0     # 视角单次对齐超时（秒）
+CAMERA_ALIGN_ROUNDS = 4        # 视角单次对齐最多修正轮数
+CAMERA_INIT_ROUNDS = 3         # 初次/复活/换图一次性对齐最多修正轮数
+CAMERA_OK_COOLDOWN = 15.0      # 对齐成功后的静默（秒）
+CAMERA_FAIL_COOLDOWN = 15.0    # 对齐失败后的静默（秒）
+CAMERA_ABORT_COOLDOWN = 3.0    # 因主号开始操作而中止后的静默（秒）
+CAMERA_FAIL_GIVEUP = 3         # 同一窗口连续失败次数上限，超过则暂停该维度一段时间
+CAMERA_GIVEUP_RETRY_VIEW = 60.0  # 视角放弃后多久重新尝试（秒）：视角失败多因真在操作，不宜频繁重试
+CAMERA_GIVEUP_RETRY_DIST = 6.0   # 距离放弃后多久重新尝试（秒）：副本循环短，6 秒内必须再给机会
+# 连续跟随（真人一直按着右键时）：不需要伪造右键，每 tick 补一点相对位移把视角拉回主号
+CAMERA_SERVO_DEAD = 0.026      # 连续跟随死区（约 1.5°）
+CAMERA_SERVO_MAX_PX = 8        # 连续跟随每 tick 最多补充像素（约 0.9°）
+CAMERA_INIT_SETTLE = 1.5       # 同步开始后多久允许初次对齐（秒）
+# 距离校准：滚轮不需要伪造右键，可独立于视角安静期，只看“主号没在滚”与两号是否同处一地
+CAMERA_DIST_QUIET = 0.30       # 主号滚轮需静止多久才评估距离（秒）
+CAMERA_DIST_EPS = 0.05         # 距离变化判定阈值
+CAMERA_DIST_SETTLE = 0.15      # 连续滚动节奏：每轮之间等待游戏生效的时间（秒）
+CAMERA_DIST_TICK_MAX = 12      # 连续滚动每轮最多下发的格数（含倍率，实际游戏只吃其中一部分）
+CAMERA_DIST_TIMEOUT = 8.0      # 连续滚动最多持续多久（秒），超时按失败收尾
+CAMERA_DIST_CONFIRM = 0.4      # 距离偏差持续多久才确认触发（秒），比视角灵敏
+CAMERA_DIST_COOLDOWN = 3.0     # 距离对齐后的静默（秒）：不能沿用视角的 15 秒，否则跟不上滚轮
+CAMERA_DIST_RATIO_RESTRICTED = 0.15  # 受限空间（副本/室内）触发比例
+CAMERA_DIST_RATIO_OPEN = 0.35        # 开放世界默认触发比例（可被配置项覆盖）
+CAMERA_DIST_DEAD_RATIO = 0.4         # 死区 = 触发比例 × 该系数
+CAMERA_DIST_MIN_NOTCHES = 2          # 绝对下限：差不到 2 格不滚，防小距离抖动
+CAMERA_DIST_ALIGN_RANGE = 15.0       # 两号水平距离超过该值不做距离对齐（地形不同，滚了也没意义）
 AUTO_START_DELAY_MS = 5000    # 开启“启动时自动开始同步”后，识别到窗口再等待的时间（毫秒）
 
 
@@ -755,6 +800,78 @@ class FF14Memory:
         except Exception as e:
             return {"available": False, "open": None, "prompt": "", "reason": "读取 SelectYesno 失败：%s" % e}
 
+    def contents_finder_confirm_state(self):
+        """只读识别“进入副本”确认窗（ContentsFinderConfirm）：匹配成功后带“参加/取消”的确认框。
+
+        该窗文本是副本名而非固定句式，所以只按界面名 + 可见性判定；读不到一律 fail-closed。
+        返回 {"available": bool, "open": bool|None, "name": 副本名, "reason": str}。
+        """
+        if not self._ready:
+            try:
+                self.prepare()
+            except Exception:
+                return {"available": False, "open": None, "name": "", "reason": "FF14 内存未就绪"}
+        try:
+            addon = 0
+            for ptr in self._loaded_addon_ptrs():
+                if self._addon_name(ptr) == ADDON_CONTENTS_FINDER_CONFIRM_NAME:
+                    addon = ptr
+                    break
+        except Exception as e:
+            return {"available": False, "open": None, "name": "", "reason": "无法读取 AddonManager：%s" % e}
+        if not addon:
+            return {"available": True, "open": False, "name": "", "reason": "ContentsFinderConfirm addon not loaded"}
+        try:
+            flags = self.u32(addon + OFF_ATK_UNIT_FLAGS)
+            vis = (flags >> ATK_UNIT_VISIBILITY_SHIFT) & ATK_UNIT_VISIBILITY_MASK
+            if not (vis & ATK_UNIT_VISIBLE_BIT):
+                return {"available": True, "open": False, "name": "", "reason": "ContentsFinderConfirm addon hidden"}
+            try:
+                name = self._read_yesno_prompt(addon) or ""
+            except Exception:
+                name = ""
+            return {"available": True, "open": True, "name": name, "reason": ""}
+        except Exception as e:
+            return {"available": False, "open": None, "name": "", "reason": "读取 ContentsFinderConfirm 失败：%s" % e}
+
+    def addon_window_state(self, names):
+        """只读判断给定界面名里是否有可见窗口（用于确认“任务菜单”真的打开了）。
+
+        返回 {"available", "open", "found", "visible", "reason"}；visible 是当前可见界面名列表
+        （诊断用，界面名随版本改变时据此定位）。读不到一律 available=False，调用方必须 fail-closed。
+        """
+        wanted = tuple(n for n in (names or ()) if n)
+        if not self._ready:
+            try:
+                self.prepare()
+            except Exception:
+                return {"available": False, "open": None, "found": "", "visible": [],
+                        "reason": "FF14 内存未就绪"}
+        try:
+            ptrs = self._loaded_addon_ptrs()
+        except Exception as e:
+            return {"available": False, "open": None, "found": "", "visible": [],
+                    "reason": "无法读取 AddonManager：%s" % e}
+        visible = []
+        found = ""
+        try:
+            for ptr in ptrs:
+                name = self._addon_name(ptr)
+                if not name:
+                    continue
+                flags = self.u32(ptr + OFF_ATK_UNIT_FLAGS)
+                vis = (flags >> ATK_UNIT_VISIBILITY_SHIFT) & ATK_UNIT_VISIBILITY_MASK
+                if not (vis & ATK_UNIT_VISIBLE_BIT):
+                    continue
+                visible.append(name)
+                if not found and name in wanted:
+                    found = name
+        except Exception as e:
+            return {"available": False, "open": None, "found": "", "visible": visible,
+                    "reason": "读取界面状态失败：%s" % e}
+        return {"available": True, "open": bool(found), "found": found, "visible": visible,
+                "reason": "" if found else "未检测到任务菜单窗口"}
+
     # ---------- 队伍成员（只读 GroupManager.MainGroup） ----------
     def party_state(self):
         """只读读取当前队伍成员；按 MemberCount 限定有效槽位（未使用槽位会残留历史成员，必须忽略）。
@@ -902,6 +1019,8 @@ class FF14Memory:
             hp = max_hp = None
             in_combat = None
         dir_h = None
+        dir_v = None
+        cam_dist = None
         cam = 0
         try:
             cam = self.ptr(self.control)
@@ -912,6 +1031,20 @@ class FF14Memory:
         if dir_h is None or not math.isfinite(dir_h):
             dir_h = None
             cam = 0  # 镜头朝向不可用：与拿不到镜头指针同等处理（camera=False）
+        # 俯仰/相机距离独立 try：读不到只让对应字段 unknown，不影响 dir_h/camera 的既有语义
+        if cam:
+            try:
+                dir_v = self.f32(cam + OFF_CAMERA_DIR_V)
+            except OSError:
+                dir_v = None
+            try:
+                cam_dist = self.f32(cam + OFF_CAMERA_DISTANCE)
+            except OSError:
+                cam_dist = None
+            if dir_v is not None and not math.isfinite(dir_v):
+                dir_v = None
+            if cam_dist is not None and not math.isfinite(cam_dist):
+                cam_dist = None
         if not all(math.isfinite(v) and abs(v) < 50000 for v in pos):
             return {"ok": False, "reason": "坐标数据异常"}
         return {
@@ -926,6 +1059,8 @@ class FF14Memory:
             "in_combat": in_combat,
             "teleporting": self.teleport_active(),
             "dir_h": dir_h,
+            "dir_v": dir_v,
+            "cam_dist": cam_dist,
             "camera": bool(cam),
             "territory": territory,
             "map_id": map_id,
@@ -963,6 +1098,27 @@ INVITE_CONFIRM_RETRIES = 1       # 同一弹窗仍开着且无变化时的重试
 INVITE_RETRY_GAP = 0.4           # 重试前等待（秒）
 INVITE_CONFIRM_POLL = 0.08       # 等待弹窗消失时的轮询间隔（秒）
 INVITE_STATUS_HOLD = 5.0         # 同意/跳过状态行保留时长（秒）
+# 自动确认进入副本 / 自动退本（AutoDutyHelper）：只读识别弹窗与地图状态 → 统一延迟 → 后台发送按键
+DUTY_TICK = 0.3                  # 轮询周期（秒）
+DUTY_STABLE_READS = 2            # 连续读到同一确认窗的次数（防半更新误判）
+# 进入副本确认窗：「参加」不是默认焦点，真机实测 2026-12-31 小键盘 0 → 4 → 0 才能进本
+DUTY_ENTER_VKS = (TELEPORT_NAV_OK_VK, INVITE_SELECT_VK, TELEPORT_NAV_OK_VK)
+DUTY_CONFIRM_WAIT = 1.2          # 发送确认键后等待确认窗消失的上限（秒）
+DUTY_CONFIRM_RETRIES = 1         # 确认窗仍开着且无变化时的补按次数（防后台按键被吞）
+DUTY_RETRY_GAP = 0.4             # 补按前等待（秒）
+DUTY_POLL = 0.08                 # 等待界面变化时的轮询间隔（秒）
+# 自动退本：先用可配置的“任务菜单键”（默认 U，游戏默认的任务搜索器键）打开任务菜单，
+# 再发 小键盘 0 → 0 → 4 → 0：真机实测 2026-12-31 该导航已含“确定要退出任务吗？”弹窗的选项与确认
+ADDON_DUTY_MENU_NAMES = ("ContentsFinder", "DutyFinder")
+DUTY_LEAVE_NAV_VKS = (TELEPORT_NAV_OK_VK, TELEPORT_NAV_OK_VK, INVITE_SELECT_VK, TELEPORT_NAV_OK_VK)
+DUTY_MENU_OPEN_WAIT = 1.5        # 发送任务菜单键后等待菜单窗口出现的上限（秒）
+DUTY_FOREGROUND_SETTLE = 0.25    # 临时切前台后等待游戏接收焦点的时长（秒）
+DUTY_ARM_SETTLE = 2.0            # 布防后多久才把“主号读图/窗口消失”当作离开信号（避开刚进本那一下）
+DUTY_MAIN_GONE_LEAVE = 4.0       # 主号窗口持续不可见多久视为已离开（秒）
+DUTY_MAIN_GONE_GRACE = 20.0      # 主号窗口持续不可见超过多久则放弃本次布防（秒）
+DUTY_LEAVE_VERIFY_WAIT = 10.0    # 发完序列后等待地图真正离开的上限（秒）
+DUTY_LEAVE_RETRIES = 1           # 菜单没打开或超时未离开时补发一次的次数
+DUTY_STATUS_HOLD = 5.0           # 状态行保留时长（秒）
 
 
 def get_last_detected_character_names():

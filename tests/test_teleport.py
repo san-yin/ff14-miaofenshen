@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """keysync.config 传送数据纯逻辑测试：可见列表、目标解析、住宅条目识别与迁移。"""
 from keysync import config
+from keysync.engine import _should_log_status
 
 
 # -------------------- 住宅区手动回退配置（旧版文本迁移） --------------------
@@ -155,3 +156,54 @@ def test_resolve_from_teleport_list_error_cases():
     entry, idx, count, err = config.resolve_teleport_target_from_teleport_list(
         {"map_id": 12, "territory": 129}, [_info(0, aetheryte_id=52, territory=134)])
     assert entry is None and idx == -1 and "未找到地图 ID 12" in err
+
+
+# -------------------- 同城街区回退（海都上层/下层等） --------------------
+def test_maps_share_city_pairs():
+    assert config.maps_share_city(11, 12) and config.maps_share_city(12, 11)
+    assert config.maps_share_city(3, 2) and config.maps_share_city(2, 3)
+    assert config.maps_share_city(14, 13) and config.maps_share_city(219, 218)
+    assert not config.maps_share_city(12, 13)
+    assert not config.maps_share_city(0, 0)
+
+
+def test_resolve_from_teleport_list_falls_back_to_same_city():
+    entries = [
+        _info(0, aetheryte_id=52, territory=134),   # 中拉诺西亚
+        _info(1, aetheryte_id=8, territory=129),    # 利姆萨·罗敏萨下层甲板
+    ]
+    # 控制角色在海都上层甲板（map 11，无以太之光）-> 回退传送到下层甲板
+    entry, idx, count, err = config.resolve_teleport_target_from_teleport_list(
+        {"map_id": 11, "territory": 128}, entries)
+    assert err == "" and idx == 1 and count == 2
+    assert entry["id"] == 8 and entry["fallback_from"] == 11
+
+
+def test_resolve_static_falls_back_for_gridania_old_street():
+    entry, idx, _visible, err = config.resolve_teleport_target(
+        {"map_id": 3, "territory": 133}, [2], [])
+    assert err == "" and idx == 0 and entry["id"] == 2 and entry["fallback_from"] == 3
+
+
+def test_city_fallback_missing_reports_neighbor_district():
+    entry, idx, _count, err = config.resolve_teleport_target_from_teleport_list(
+        {"map_id": 11, "territory": 128}, [_info(0, aetheryte_id=9, territory=130)])
+    assert entry is None and idx == -1
+    assert "下层甲板" in err and "副本" not in err
+
+
+def test_teleport_entry_matches_map_uses_destination_map():
+    entry = {"map_id": 12, "territory": 129}
+    assert config.teleport_entry_matches_map(entry, 12, 129)
+    assert not config.teleport_entry_matches_map(entry, 11, 128)
+
+
+def test_status_log_only_key_states():
+    """状态并入主日志的过滤：只记关键状态，进度/确认中不写，避免刷屏。"""
+    assert _should_log_status("自动传送待命：两个角色同图")
+    assert _should_log_status("自动传送暂停：控制角色在住宅区")
+    assert _should_log_status("自动传送不可用：未设置传送菜单键")
+    assert not _should_log_status("自动同意跳过：自动同意队伍邀请已关闭")
+    assert not _should_log_status("自动传送检测：控制与传送角色不同地图，确认中…")
+    assert not _should_log_status("自动传送中：正在打开发送角色的传送菜单…")
+    assert not _should_log_status("")

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: MIT
-"""模态弹窗：键位设置 KeySettingsDialog 与自动传送设置 TeleportSettingsDialog。"""
+"""弹窗：键位设置面板 KeySettingsDialog（内嵌进设置窗口）与自动传送设置 TeleportSettingsDialog。"""
 
 from tkinter import messagebox, ttk
 import queue
@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 
 from ..common import DEFAULT_MOVE_KEYS, FOLLOW_MACRO_COPY_HINT, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, VK_BACK, VK_DELETE, VK_F10, VK_G, VK_SPACE, clear_window_layered_style, format_binding, format_hotkey, format_wl_entry, get_work_area, guard_iconic_repaint_flash, normalize_wl_entry, scale_px, vk_display_name
-from ..config import AETHERITE_CATALOG, HOUSING_SLOTS, HOUSING_WARDS, HOUSING_WARD_TO_MAP, build_ground_macro_template, build_housing_from_teleport_list, default_config, default_ground_slot, describe_binding_issue, normalize_ground_placeholder, normalize_move_key, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profile, sanitize_teleport_profiles, sanitize_whitelist, validate_binding_set
+from ..config import AETHERITE_CATALOG, HOUSING_SLOTS, HOUSING_WARDS, HOUSING_WARD_TO_MAP, build_ground_macro_template, build_housing_from_teleport_list, default_config, default_ground_slot, describe_binding_issue, describe_save_error, normalize_ground_placeholder, normalize_move_key, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_housing, sanitize_teleport_profile, sanitize_teleport_profiles, sanitize_whitelist, validate_binding_set
 from ..memory import detect_ffxiv_character_names, get_last_detected_character_names, read_character_teleport_data, read_teleport_data_for_names
 from .theme import UI_BG, UI_BORDER, UI_BORDER_STRONG, UI_CARD, UI_CARD_PADX, UI_CARD_PADY, UI_FAINT, UI_FONT, UI_FONT_BODY, UI_FONT_BUTTON, UI_FONT_CARD_TITLE, UI_FONT_SMALL, UI_INPUT_BG, UI_MUTED, UI_MUTED_STRONG, UI_ON_PRIMARY, UI_PRIMARY, UI_PRIMARY_DARK, UI_PRIMARY_SOFT, UI_PRIMARY_SOFT_HOVER, UI_SPACE_SM, UI_SUCCESS, UI_SUCCESS_TEXT, UI_SURFACE_ALT, UI_SURFACE_HOVER, UI_TEXT, UI_TIP_BG, UI_TIP_BORDER, UI_WARN, UI_WARN_DARK
 from .widgets import Card, Pill, ScrollFrame, ask_confirm, bind_accordion_header, bind_wraplength, copy_follow_macro, make_dialog_footer, make_dialog_header, make_flat_button, make_focusable, make_form_row, make_info_block, make_interactive_keycap, make_keycap, set_activation_guard, set_button_enabled, set_button_kind, set_pill, setup_ttk_styles, style_tab_button
@@ -42,7 +42,7 @@ def _reveal_window_after_layout(win, used_alpha):
 
 
 class KeySettingsDialog:
-    """模态键位设置弹窗：基础快捷键 + 跟随放行单键 + 移动键 + 场地技能宏，保存前只改草稿。"""
+    """键位设置面板（内嵌进设置窗口）：基础快捷键 + 跟随放行单键 + 移动键 + 场地技能宏，保存前只改草稿。"""
 
     HOTKEYS = [
         ("toggle", "开始/停止同步", "开启或关闭按键与鼠标同步。"),
@@ -51,6 +51,7 @@ class KeySettingsDialog:
         ("macro", "跟随宏键", "先在游戏里用小号建宏并绑定按键，点「复制宏」可直接粘贴；再把这里录制为与游戏内宏相同的按键（主号不要绑该宏）。"),
         ("teleport_toggle", "自动过图", "按此键开/关跨图自动传送（默认 F10）。"),
         ("teleport", "传送菜单键", "先在游戏里把通用技能「传送」拖到小号热键栏并绑定一个按键，再在这里录制相同按键；跨图自动传送时用它打开小号传送界面。"),
+        ("leave_menu", "任务菜单键", "副本内自动退本时用它打开任务菜单（默认 U，游戏默认的任务搜索器键）。同步会把大号的同一按键镜像给小号，所以通常保持默认即可；游戏里改过这个键时在这里录制成一样。"),
     ]
 
     # 底部状态行文案（K03）：基础/放行/移动三页共用空闲默认；反馈短暂显示后回落。
@@ -69,12 +70,14 @@ class KeySettingsDialog:
             "teleport_toggle": [getattr(app, "teleport_toggle_hotkey_mods", 0),
                                 getattr(app, "teleport_toggle_hotkey_vk", VK_F10)],
             "teleport": [getattr(app, "teleport_mods", 0), getattr(app, "teleport_vk", 0)],
+            "leave_menu": [getattr(app, "leave_duty_menu_mods", 0),
+                           getattr(app, "leave_duty_menu_vk", 0x55)],
             "wl": self._pad_wl(app.follow_whitelist),
             "move": self._pad_move(app.move_keys),
             "ground": self._pad_ground(app.ground_macros),
         }
 
-    def __init__(self, app, initial_tab="basic", container=None, top=None):
+    def __init__(self, app, initial_tab="basic", *, container, top=None):
         self.app = app
         self.engine = app.engine
         self.draft = self._draft_baseline()
@@ -93,57 +96,13 @@ class KeySettingsDialog:
         self.tab_frames = {}
         self.tab_btns = {}
 
-        self._closed = False
-        self._uniform_content_h = None
-        self._fit_geometry = None
-        self._embedded = container is not None
+        # 只在「设置」窗口内嵌使用：内容建在调用方传入的容器里，不创建独立弹窗
         self._container = container
-        if self._embedded:
-            # 内嵌进设置窗口：不创建独立 Toplevel，内容建在传入的 container 里
-            self.top = top if top is not None else app.root
-            self._alpha_hidden = False
-        else:
-            self.top = tk.Toplevel(app.root)
-            guard_iconic_repaint_flash(self.top)
-            self._alpha_hidden = _hide_window_for_first_layout(self.top)
-            self.top.title("键位设置")
-            self.top.configure(bg=UI_BG)
-            self.top.resizable(True, True)
-            self.top.transient(app.root)
-            self.top.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.top = top if top is not None else app.root
         self._build()
         self._bind_tab_traversal_block()
         self._refresh()
         self._switch_tab(initial_tab)
-        if not self._embedded:
-            try:
-                self._fit_dialog(initial_tab, measure=False)
-                self.top.after(20, self._finish_open)
-            except Exception:
-                pass
-
-    def _finish_open(self):
-        """在透明隐藏状态下完成页签真实内容测量与最终几何设置，再一次性显示。"""
-        try:
-            if getattr(self, "_closed", False) or not self.top.winfo_exists():
-                return
-            self.top.update_idletasks()
-            self._uniform_content_h = None
-            self._fit_dialog(self.active_tab)
-            self.top.update_idletasks()
-            try:
-                self.scroll.sync_scrollbar()
-            except Exception:
-                pass
-            self.top.update_idletasks()
-            _reveal_window_after_layout(self.top, self._alpha_hidden)
-            try:
-                self.top.lift()
-                self.top.grab_set()
-            except Exception:
-                pass
-        except Exception:
-            _reveal_window_after_layout(self.top, getattr(self, "_alpha_hidden", False))
 
     def _show_tab_only(self, key):
         """只显示指定页签内容框架（不改变窗口尺寸）。"""
@@ -153,85 +112,6 @@ class KeySettingsDialog:
                     frame.pack(fill="x")
             elif frame.winfo_manager() == "pack":
                 frame.pack_forget()
-
-    def _fit_dialog(self, key=None, measure=True):
-        """按常规页签（基础/放行/移动）中最高内容确定一次统一高度；测量与首次显隐都在隐藏态完成。"""
-        try:
-            wa = get_work_area()
-            if wa:
-                wa_x, wa_y, wa_r, wa_b = wa
-                wa_w, wa_h = wa_r - wa_x, wa_b - wa_y
-            else:
-                wa_x = wa_y = 0
-                wa_w, wa_h = self.top.winfo_screenwidth(), self.top.winfo_screenheight()
-            margin = scale_px(24)
-            max_w = max(scale_px(480), wa_w - margin)
-            max_h = max(scale_px(400), wa_h - margin)
-            w = min(scale_px(780), max_w)
-            min_w = min(scale_px(620), max_w)
-            min_h = min(scale_px(360), max_h)
-            try:
-                self.top.minsize(min_w, min_h)
-                self.top.maxsize(max_w, max_h)
-            except Exception:
-                pass
-
-            def _center(h):
-                try:
-                    rx, ry = self.app.root.winfo_rootx(), self.app.root.winfo_rooty()
-                    rw, rh = self.app.root.winfo_width(), self.app.root.winfo_height()
-                    x = rx + (rw - w) // 2
-                    y = ry + (rh - h) // 2
-                except Exception:
-                    x = wa_x + (wa_w - w) // 2
-                    y = wa_y + (wa_h - h) // 2
-                x = min(max(wa_x, x), wa_x + max(0, wa_w - w))
-                y = min(max(wa_y, y), wa_y + max(0, wa_h - h))
-                return x, y
-
-            cur_w = self.top.winfo_width()
-            if cur_w != w:
-                x, y = _center(min_h)
-                self.top.geometry("%dx%d+%d+%d" % (w, min_h, x, y))
-                self.top.update_idletasks()
-            if measure and self._uniform_content_h is None:
-                # 在窗口隐藏（初始 alpha=0）时完成常规页签高度测量并缓存，避免可见态来回切换页签闪烁
-                body = self.scroll.body
-                active = self.active_tab
-                max_content_h = 0
-                try:
-                    for k in self.tab_frames:
-                        if k == "ground":
-                            continue
-                        self._show_tab_only(k)
-                        self.top.update_idletasks()
-                        try:
-                            max_content_h = max(max_content_h, int(body.winfo_reqheight()))
-                        except Exception:
-                            pass
-                finally:
-                    self._show_tab_only(active)
-                    self.top.update_idletasks()
-                self._uniform_content_h = max_content_h
-            content_h = self._uniform_content_h or 0
-            footer_h = 0
-            if getattr(self, "footer", None) is not None:
-                footer_h = self.footer.winfo_reqheight() + scale_px(8) + scale_px(14) + 1
-            desired = content_h + footer_h + scale_px(4) if measure else min_h
-            h = min(max(desired, min_h), max_h)
-            x, y = _center(h)
-            geom = "%dx%d+%d+%d" % (w, h, x, y)
-            if getattr(self, "_fit_geometry", None) != geom:
-                self._fit_geometry = geom
-                self.top.geometry(geom)
-            self.top.update_idletasks()
-            try:
-                self.scroll.sync_scrollbar()
-            except Exception:
-                pass
-            self.top.update_idletasks()
-        except Exception:
-            pass
 
     def _focus_btn(self, btn, base_bg=None, focus_color=UI_PRIMARY, always_active=False):
         make_focusable(btn, base_bg=base_bg, focus_color=focus_color)
@@ -254,12 +134,11 @@ class KeySettingsDialog:
                 pass
 
     def _block_tab_traversal(self, _event=None):
-        if self._embedded:
-            try:
-                if not self._container.winfo_ismapped():
-                    return None
-            except Exception:
+        try:
+            if not self._container.winfo_ismapped():
                 return None
+        except Exception:
+            return None
         return "break"
 
     @staticmethod
@@ -285,12 +164,14 @@ class KeySettingsDialog:
 
     def _build(self):
         top = self.top
-        parent = self._container if self._embedded else top
+        parent = self._container
         setup_ttk_styles(top)
         self.scroll = ScrollFrame(parent, bg=UI_BG, autohide_vbar=True)
         self.scroll.pack(fill="both", expand=True)
         try:
-            parent.bind("<MouseWheel>", self.scroll.handle_wheel)
+            # 滚轮事件投递给指针下的子控件，普通 Frame 不在子控件 bindtags 里收不到；
+            # 必须绑到 Toplevel（内嵌进设置窗时 parent 只是容器 Frame）
+            self.top.bind("<MouseWheel>", self.scroll.handle_wheel, add="+")
         except Exception:
             pass
         content = self.scroll.body
@@ -555,7 +436,7 @@ class KeySettingsDialog:
     def _status_revert(self):
         self._status_timer = None
         try:
-            if getattr(self, "_closed", False) or not self.top.winfo_exists():
+            if not self.top.winfo_exists():
                 return
         except Exception:
             return
@@ -931,6 +812,7 @@ class KeySettingsDialog:
         self.draft["teleport_toggle"] = [dc.get("teleport_toggle_hotkey_mods", 0),
                                         dc.get("teleport_toggle_hotkey_vk", VK_F10)]
         self.draft["teleport"] = [dc.get("teleport_mods", 0), dc.get("teleport_vk", 0)]
+        self.draft["leave_menu"] = [dc.get("leave_duty_menu_mods", 0), dc.get("leave_duty_menu_vk", 0x55)]
         self.draft["wl"] = self._pad_wl(dc.get("follow_whitelist", []))
         self.draft["move"] = self._pad_move(dc.get("move_keys", DEFAULT_MOVE_KEYS))
         self.draft["ground"] = self._pad_ground(dc.get("ground_macros", []))
@@ -952,46 +834,22 @@ class KeySettingsDialog:
             "teleport_toggle_hotkey_mods": self.draft["teleport_toggle"][0],
             "teleport_toggle_hotkey_vk": self.draft["teleport_toggle"][1],
             "teleport_mods": self.draft["teleport"][0], "teleport_vk": self.draft["teleport"][1],
+            "leave_duty_menu_mods": self.draft["leave_menu"][0],
+            "leave_duty_menu_vk": self.draft["leave_menu"][1],
             "follow_whitelist": sanitize_whitelist(self.draft["wl"]),
             "move_keys": sanitize_move_keys(self.draft["move"]),
             "ground_macros": sanitize_ground_macros(self.draft["ground"]),
         })
         if not ok:
-            msg = "键位已应用，但保存失败：%s（重启后会丢失，请检查程序目录是否可写）" % (err or "未知原因")
-            if self._embedded:
-                self._set_status(msg, UI_WARN)
-            else:
-                messagebox.showwarning("保存失败", msg, parent=self.top)
+            self._set_status("键位已应用，但保存失败：%s（重启后会丢失）" % describe_save_error(err),
+                             UI_WARN)
             return
-        if self._embedded:
-            self._set_status("键位已保存并应用", UI_SUCCESS)
-            return
-        self._close()
+        self._set_status("键位已保存并应用", UI_SUCCESS)
 
     def _on_cancel(self):
-        """取消：结束录制并放弃未保存修改；内嵌模式关闭整个设置窗口，独立模式销毁弹窗。"""
+        """取消：结束录制并放弃未保存修改，关闭整个设置窗口。"""
         self._stop_recording()
-        if self._embedded:
-            self.app._close_settings()
-            return
-        self._close()
-
-    def _close(self):
-        """统一关闭出口：先结束录制；内嵌面板只刷新，窗口由设置窗口的拥有者销毁。"""
-        self._stop_recording()
-        if self._embedded:
-            self._refresh()
-            return
-        self._closed = True
-        self.app.key_dialog = None
-        try:
-            self.top.grab_release()
-        except Exception:
-            pass
-        try:
-            self.top.destroy()
-        except Exception:
-            pass
+        self.app._close_settings()
 
     def _draft_dirty(self):
         """草稿与已保存基线是否有差异（场地宏输入框先同步回草稿）。"""

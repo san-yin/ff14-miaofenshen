@@ -19,6 +19,7 @@ def make_draft():
     return {
         "toggle": [0, 0x77], "follow": [0, 0], "park": [0, VK_G],
         "macro": [0, 0x7B], "teleport_toggle": [0, VK_F10], "teleport": [2, 0x5A],
+        "leave_menu": [0, 0x55],
         "wl": [(0, 0)] * 5,
         "move": [VK_W, VK_S, VK_A, VK_D],
         "ground": [default_ground_slot() for _ in range(8)],

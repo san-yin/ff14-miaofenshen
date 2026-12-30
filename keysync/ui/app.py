@@ -5,6 +5,7 @@
 import atexit
 import ctypes
 import faulthandler
+import gc
 from tkinter import messagebox, ttk
 import os
 import queue
@@ -15,8 +16,8 @@ import time
 import tkinter as tk
 from datetime import datetime
 
-from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_F10, VK_G, app_dir, clear_window_layered_style, detect_dpi, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, guard_iconic_repaint_flash, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, suppress_iconic_repaint_flash, user32, vk_display_name
-from ..config import CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_ui_scale, sanitize_whitelist, save_config
+from ..common import APP_AUTHORS, APP_LICENSE, APP_NAME, APP_VERSION, DEFAULT_MOVE_KEYS, FFXIV_CLASS, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, UI_SCALE_OPTIONS, VK_F10, VK_G, app_dir, clear_window_layered_style, detect_dpi, diag_log, enable_dpi_awareness, enumerate_ffxiv_windows, find_icon_path, find_logo_path, fit_window_to_work_area, format_binding, format_hotkey, format_wl_entry, get_dpi_scale, get_ui_scale, get_work_area, guard_iconic_repaint_flash, is_admin, kernel32, normalize_wl_entry, release_cursor_clip, rotate_log_if_needed, scale_px, set_scale_state, suppress_iconic_repaint_flash, user32, vk_display_name
+from ..config import AUTO_DELAY_DEFAULT_SECONDS, AUTO_DELAY_LABEL_TO_MODE, AUTO_DELAY_MAX_SECONDS, AUTO_DELAY_MIN_SECONDS, AUTO_DELAY_MODES_LABELS, CALIB_DEFAULT_DEVIATION, CALIB_LABEL_TO_STRATEGY, CALIB_STRATEGY_LABELS, describe_save_error, format_ground_slot_brief, load_config_with_issues, normalize_calib_strategy, sanitize_auto_delay_mode, sanitize_auto_delay_seconds, sanitize_calib_deviation, sanitize_character_name, sanitize_ground_macros, sanitize_move_keys, sanitize_teleport_profiles, sanitize_ui_scale, sanitize_whitelist, save_config
 from ..engine import SyncEngine
 from ..memory import AUTO_START_DELAY_MS
 from ..api import API_VERSION, LocalApiServer, filter_events
@@ -28,6 +29,20 @@ from .widgets import Card, Pill, ScrollFrame, Toggle, ask_confirm, bind_accordio
 
 _log_fp = None
 _mutex_handle = None
+# 循环 GC 由 Tk 主线程按此间隔回收（见 _throttle_automatic_gc 的说明）
+GC_COLLECT_INTERVAL_MS = 5000
+
+
+def _throttle_automatic_gc():
+    """关闭自动循环 GC，改由 Tk 主线程定时回收。
+
+    tkinter 变量析构会调用 Tcl，而 Tcl 调用要等 Tk 主线程服务；若循环 GC 落在引擎工作线程里，
+    工作线程可能正持有 engine.lock，主线程又在等这把锁 → 互等死锁（切界面缩放时已实测复现）。
+    关掉自动回收后，循环垃圾只会在主线程的 gc.collect() 里析构。
+    """
+    gc.disable()
+
+
 class App:
     def __init__(self, api=False, api_test=False):
         self._api_enabled = bool(api) or bool(api_test)
@@ -36,6 +51,9 @@ class App:
         self.root = tk.Tk()
         # 创建后立即隐藏，确保构建界面与布局适配过程完全不可见
         self.root.withdraw()
+        # 循环 GC 限定在 Tk 主线程，避免工作线程析构 tkinter 变量时与引擎锁互等死锁
+        _throttle_automatic_gc()
+        self.root.after(GC_COLLECT_INTERVAL_MS, self._collect_gc)
         # 首次映射后外层窗口句柄才确定，届时再安装最小化/恢复防黑块保护
         self.root.bind("<Map>", self._on_root_map_guard, add="+")
         try:
@@ -102,6 +120,15 @@ class App:
         self.auto_accept_party_default = bool(cfg.get("auto_accept_party_invite", True))
         self.auto_accept_teleport_default = bool(cfg.get("auto_accept_teleport_invite", True))
         self.auto_accept_local_only_default = bool(cfg.get("auto_accept_teleport_local_only", False))
+        # 自动确认进入副本 / 自动退本（默认关闭）与两者共用的执行延迟
+        self.auto_confirm_enter_default = bool(cfg.get("auto_confirm_enter_duty", False))
+        self.auto_leave_duty_default = bool(cfg.get("auto_leave_duty", False))
+        self.leave_duty_menu_mods = int(cfg.get("leave_duty_menu_mods", 0) or 0)
+        self.leave_duty_menu_vk = int(cfg.get("leave_duty_menu_vk", 0x55) or 0)
+        self.auto_delay_mode_default = sanitize_auto_delay_mode(
+            cfg.get("auto_action_delay_mode", "immediate"))
+        self.auto_delay_seconds_default = sanitize_auto_delay_seconds(
+            cfg.get("auto_action_delay_seconds", AUTO_DELAY_DEFAULT_SECONDS))
         # F13：旧版传送配置迁移只在 load_config_with_issues() 里做一次，这里只消费规范化结果
         self.teleport_profiles = cfg.get("teleport_profiles", {})
         self.auto_resume_default = bool(cfg.get("auto_resume", True))
@@ -109,6 +136,13 @@ class App:
         self.calib_strategy_default = normalize_calib_strategy(cfg.get("calib_strategy", "hybrid"))
         self.calib_deviation_default = sanitize_calib_deviation(
             cfg.get("calib_deviation", CALIB_DEFAULT_DEVIATION))
+        # 镜头/相机距离校准：默认内置行为（界面不再提供开关），阈值只保留在配置里作为内部值
+        self.calib_camera_default = True
+        self.calib_camera_thresholds = {
+            "yaw_trigger": 15.0, "yaw_dead": 5.0,
+            "pitch_trigger": 20.0, "pitch_dead": 7.0,
+            "dist_trigger": 35.0, "dist_dead": 12.0,
+        }
         self.auto_start_sync = bool(cfg.get("auto_start_sync", False))
         self._auto_started = False
         self._auto_start_job = None
@@ -125,6 +159,7 @@ class App:
         self.engine.set_auto_resume(self.auto_resume_default)
         self.engine.set_calib(self.calib_enabled_default, self.calib_strategy_default,
                               self.calib_deviation_default)
+        self.engine.set_calib_camera(self.calib_camera_default, self.calib_camera_thresholds)
         self.engine.set_auto_teleport(
             self.teleport_auto_default, self.teleport_mods, self.teleport_vk,
             self.teleport_profiles, self.teleport_main_name, self.teleport_alt_name,
@@ -132,8 +167,11 @@ class App:
         self.engine.set_auto_accept(
             self.auto_accept_party_default, self.auto_accept_teleport_default,
             self.auto_accept_local_only_default)
+        self.engine.set_auto_actions(
+            self.auto_confirm_enter_default, self.auto_leave_duty_default,
+            self.auto_delay_mode_default, self.auto_delay_seconds_default)
+        self.engine.set_leave_duty_key(self.leave_duty_menu_mods, self.leave_duty_menu_vk)
 
-        self.key_dialog = None
         self.teleport_dialog = None
         self._guide_modal = None
         self.win_vars = {}
@@ -168,12 +206,20 @@ class App:
         self.calib_strategy_var = tk.StringVar(
             value=CALIB_STRATEGY_LABELS.get(self.calib_strategy_default, "智能（远距沿轨迹）"))
         self.calib_status_var = tk.StringVar(value="")
+        self.calib_camera_status_var = tk.StringVar(value="")
         self.teleport_auto_var = tk.BooleanVar(value=self.teleport_auto_default)
         self.teleport_status_var = tk.StringVar(value="")
         self.teleport_summary_var = tk.StringVar(value="")
         self.auto_accept_party_var = tk.BooleanVar(value=self.auto_accept_party_default)
         self.auto_accept_teleport_var = tk.BooleanVar(value=self.auto_accept_teleport_default)
         self.auto_accept_local_only_var = tk.BooleanVar(value=self.auto_accept_local_only_default)
+        self.auto_confirm_enter_var = tk.BooleanVar(value=self.auto_confirm_enter_default)
+        self.auto_leave_duty_var = tk.BooleanVar(value=self.auto_leave_duty_default)
+        self.auto_delay_mode_var = tk.StringVar(
+            value=AUTO_DELAY_MODES_LABELS.get(self.auto_delay_mode_default, "立即执行"))
+        self.auto_delay_seconds_var = tk.StringVar(value=str(self.auto_delay_seconds_default))
+        self.enter_duty_status_var = tk.StringVar(value="")
+        self.leave_duty_status_var = tk.StringVar(value="")
         self.invite_status_var = tk.StringVar(value="")
         self.verbose_var = tk.BooleanVar(value=False)
         self.last_sync_var = tk.StringVar(value="最近同步：暂无")
@@ -407,8 +453,8 @@ class App:
         if abs(new_scale - get_ui_scale()) < 1e-6:
             return
         try:
-            if self.key_dialog is not None:
-                self.key_dialog._on_cancel()
+            # 缩放会重建主界面：先关掉设置窗口（含内嵌键位面板的录制态），避免旧缩放残留
+            self._close_settings()
         except Exception:
             pass
         set_scale_state(ui_scale=new_scale)
@@ -440,6 +486,8 @@ class App:
         self._compact_mode = False
         self._compact_labels = []
         self._pill_sig = None
+        # 重建后小节卡片是全新的，排版缓存必须复位，否则 _layout_sections() 会提前返回、卡片不再挂载
+        self._sections_wide = None
         self._build_ui()
         self._refresh_pill()
         self._update_toggle_ui()
@@ -450,6 +498,17 @@ class App:
         except Exception:
             pass
         self._fit_window_height()
+
+    def _collect_gc(self):
+        """在 Tk 主线程做循环回收；tkinter 变量析构必须留在主线程，不能落到引擎线程。"""
+        try:
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            self.root.after(GC_COLLECT_INTERVAL_MS, self._collect_gc)
+        except Exception:
+            pass
 
     def _fit_window_height(self):
         try:
@@ -787,6 +846,10 @@ class App:
                 bg=UI_CARD, fg=UI_WARN, font=(UI_FONT, 9), justify="left", anchor="w")
             warn_lbl.pack(anchor="w", pady=(scale_px(4), 0))
             bind_wraplength(warn_lbl, left, margin=4)
+        # 同步开启但有效目标不足 2 个时的降级提示：只在需要时显示，不改开关状态
+        self.sync_hint_lbl = tk.Label(
+            left, text="", bg=UI_CARD, fg=UI_WARN, font=(UI_FONT, 9), justify="left", anchor="w")
+        self._sync_hint_text = ""
 
         # ---------- 核心操作区（固定） ----------
         self.act_card = Card(fixed, padx=16, pady=10)
@@ -985,17 +1048,29 @@ class App:
         self.auto_accept_party_var.trace_add("write", lambda *a: self._apply_auto_accept())
         self.auto_accept_teleport_var.trace_add("write", lambda *a: self._apply_auto_accept())
         self.auto_accept_local_only_var.trace_add("write", lambda *a: self._apply_auto_accept())
+        self.auto_confirm_enter_var.trace_add("write", lambda *a: self._apply_auto_duty())
+        self.auto_leave_duty_var.trace_add("write", lambda *a: self._apply_auto_duty())
+        self.auto_delay_mode_var.trace_add("write", lambda *a: self._apply_auto_duty())
         self.verbose_var.trace_add("write", lambda *a: setattr(self.engine, "verbose", bool(self.verbose_var.get())))
         self.last_sync_var.trace_add("write", lambda *a: self._refresh_last_sync_style())
         self.calib_status_var.trace_add(
             "write", lambda *a: self._sync_optional_status_label(
                 getattr(self, "calib_state_lbl", None), self.calib_status_var))
+        self.calib_camera_status_var.trace_add(
+            "write", lambda *a: self._sync_optional_status_label(
+                getattr(self, "calib_camera_state_lbl", None), self.calib_camera_status_var))
         self.teleport_status_var.trace_add(
             "write", lambda *a: self._sync_optional_status_label(
                 getattr(self, "teleport_state_lbl", None), self.teleport_status_var))
         self.invite_status_var.trace_add(
             "write", lambda *a: self._sync_optional_status_label(
                 getattr(self, "invite_state_lbl", None), self.invite_status_var))
+        self.enter_duty_status_var.trace_add(
+            "write", lambda *a: self._sync_optional_status_label(
+                getattr(self, "enter_duty_state_lbl", None), self.enter_duty_status_var))
+        self.leave_duty_status_var.trace_add(
+            "write", lambda *a: self._sync_optional_status_label(
+                getattr(self, "leave_duty_state_lbl", None), self.leave_duty_status_var))
 
     def _apply_side_sync(self):
         self.engine.set_side_sync(bool(self.side_var.get()))
@@ -1048,6 +1123,60 @@ class App:
         self._append_log("自动同意设置已更新：队伍邀请=%s，传送邀请=%s，传送范围=%s" % (
             "开" if party_on else "关", "开" if tele_on else "关",
             "仅本地另一角色（严格）" if local_only else "队伍内任意成员（宽松）"))
+
+    def _apply_auto_duty(self):
+        """应用“确认进入副本 / 自动退本 / 统一执行延迟”（延迟对同意邀请、确认进本、自动退本同时生效）。"""
+        confirm_on = bool(self.auto_confirm_enter_var.get())
+        leave_on = bool(self.auto_leave_duty_var.get())
+        mode = AUTO_DELAY_LABEL_TO_MODE.get(self.auto_delay_mode_var.get(),
+                                           self.auto_delay_mode_default)
+        seconds = sanitize_auto_delay_seconds(self.auto_delay_seconds_var.get())
+        prev = (self.auto_confirm_enter_default, self.auto_leave_duty_default,
+                self.auto_delay_mode_default, self.auto_delay_seconds_default)
+        self.auto_confirm_enter_default = confirm_on
+        self.auto_leave_duty_default = leave_on
+        self.auto_delay_mode_default = mode
+        self.auto_delay_seconds_default = seconds
+        self.auto_delay_seconds_var.set(str(seconds))
+        self.engine.set_auto_actions(confirm_on, leave_on, mode, seconds)
+        self._refresh_delay_controls()
+        self._save_config()
+        if prev == (confirm_on, leave_on, mode, seconds):
+            return  # 秒数旋钮逐次点击时不刷日志
+        if mode == "immediate":
+            delay_txt = "立即执行"
+        elif mode == "fixed":
+            delay_txt = "固定等待 %d 秒" % seconds
+        else:
+            delay_txt = "随机等待 1~10 秒"
+        self._append_log("自动确认与退本已更新：确认进入副本=%s，自动退本=%s，执行延迟=%s" % (
+            "开" if confirm_on else "关", "开" if leave_on else "关", delay_txt))
+
+    def _refresh_delay_controls(self):
+        """立即执行时秒数控件禁用（数值仍保留，切回固定/随机时继续沿用）。"""
+        spin = getattr(self, "auto_delay_seconds_spin", None)
+        if spin is None:
+            return
+        try:
+            spin.configure(state="disabled" if self.auto_delay_mode_default == "immediate" else "normal")
+        except Exception:
+            pass
+
+    def _on_delay_seconds_wheel(self, event):
+        """延迟秒数滚轮：只改数字并阻止页面跟着滚动；立即执行（秒数控件禁用）时交给页面滚动。"""
+        try:
+            if self.auto_delay_mode_default == "immediate":
+                return None
+            delta = int(getattr(event, "delta", 0))
+            if delta == 0:
+                return "break"
+            cur = sanitize_auto_delay_seconds(self.auto_delay_seconds_var.get())
+            step = 1 if delta > 0 else -1
+            cur = max(AUTO_DELAY_MIN_SECONDS, min(AUTO_DELAY_MAX_SECONDS, cur + step))
+            self.auto_delay_seconds_var.set(str(cur))
+            return "break"
+        except Exception:
+            return "break"
 
     def _refresh_teleport_summary(self):
         alt_name = getattr(self, "teleport_alt_name", "") or ""
@@ -1279,6 +1408,37 @@ class App:
             set_pill(self.status_pill, "quiet_warn", "权限不足")
         else:
             set_pill(self.status_pill, "neutral", "未开启")
+
+    def _refresh_sync_hint(self):
+        """同步已开启但有效目标不足 2 个时提示降级；只改提示文字，不动开关状态。"""
+        lbl = getattr(self, "sync_hint_lbl", None)
+        if lbl is None:
+            return
+        text = ""
+        try:
+            if self.engine.enabled:
+                with self.engine.lock:
+                    targets = [h for h in list(self.engine.targets) if user32.IsWindow(h)]
+                count = len(targets)
+                if count == 0:
+                    text = "同步已开启，但当前没有有效的目标窗口（客户端重登或切角色后会自行恢复）"
+                elif count < 2:
+                    text = "同步已开启，当前仅 1 个目标窗口（至少需要 2 个；客户端重登或切角色后会自行恢复）"
+        except Exception:
+            return
+        if text == self._sync_hint_text:
+            return
+        self._sync_hint_text = text
+        try:
+            if text:
+                lbl.configure(text=text)
+                if not lbl.winfo_manager():
+                    lbl.pack(anchor="w", pady=(scale_px(4), 0))
+                    bind_wraplength(lbl, self._hdr_left, margin=4)
+            elif lbl.winfo_manager():
+                lbl.pack_forget()
+        except Exception:
+            pass
 
     def _update_toggle_ui(self):
         e = self.engine
@@ -1567,7 +1727,15 @@ class App:
         self.settings_bodies["feature"] = feature_body
         self.settings_bodies["keysync"] = key_body
 
-        self._build_feature_settings(feature_body)
+        # 功能页内容在小工作区下会超一屏：套滚动容器（与键位页一致），滚轮绑在窗口层
+        self.settings_feature_scroll = ScrollFrame(feature_body, bg=UI_BG, autohide_vbar=True)
+        self.settings_feature_scroll.pack(fill="both", expand=True)
+        try:
+            top.bind("<MouseWheel>", self.settings_feature_scroll.handle_wheel, add="+")
+        except Exception:
+            pass
+
+        self._build_feature_settings(self.settings_feature_scroll.body)
         self.settings_key_dialog = KeySettingsDialog(self, "basic", container=key_body, top=top)
 
         try:
@@ -1585,6 +1753,8 @@ class App:
             top.minsize(min(scale_px(560), w), min(scale_px(420), h))
         except Exception:
             top.geometry("760x700")
+        # geometry() 只算客户区，按真实外框再校正一次，避免底部/顶部超出工作区
+        fit_window_to_work_area(top)
 
         self._switch_settings_tab(tab)
         if tab == "keysync" and key_tab:
@@ -1753,6 +1923,12 @@ class App:
                                         justify="left", anchor="w")
         bind_wraplength(self.calib_state_lbl, cbody, margin=8)
         self._sync_optional_status_label(self.calib_state_lbl, self.calib_status_var)
+        self.calib_camera_state_lbl = tk.Label(cbody, textvariable=self.calib_camera_status_var,
+                                               bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
+                                               justify="left", anchor="w")
+        bind_wraplength(self.calib_camera_state_lbl, cbody, margin=8)
+        self._sync_optional_status_label(self.calib_camera_state_lbl,
+                                         self.calib_camera_status_var)
 
         section_title(cbody, "自动传送（跨图）", right_var=self.teleport_auto_var)
         tp_box, _ = make_info_block(cbody, "检测到主号与小号不同地图时自动传送；需先配置角色与传送菜单键")
@@ -1760,38 +1936,66 @@ class App:
         option_row(cbody, "传送角色与目标设置", sub_var=self.teleport_summary_var,
                    link_text="设置 ›", link_cmd=self._open_teleport_settings,
                    click_cmd=self._open_teleport_settings)
-        option_row(cbody, "自动同意传送邀请",
-                   "仅当本地另一绑定角色在队伍内时自动同意；默认接受队伍内任意成员的传送邀请",
-                   var=self.auto_accept_teleport_var)
-        option_row(cbody, "传送邀请仅限本地另一角色（严格）",
-                   "关闭=宽松（队伍内任何成员的传送邀请都接受）；开启=仅当队伍里只有本地两个绑定角色时接受",
-                   var=self.auto_accept_local_only_var)
         self.teleport_state_lbl = tk.Label(cbody, textvariable=self.teleport_status_var,
                                            bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
                                            justify="left", anchor="w")
         bind_wraplength(self.teleport_state_lbl, cbody, margin=8)
         self._sync_optional_status_label(self.teleport_state_lbl, self.teleport_status_var)
 
-        section_title(cbody, "自动同意邀请")
+        section_title(cbody, "自动确认与退本")
+        duty_box, _ = make_info_block(
+            cbody, "只读识别游戏弹窗后代为按键；执行延迟对同意邀请、确认进入副本、自动退本同时生效")
+        duty_box.pack(fill="x", pady=(0, scale_px(3)))
         option_row(cbody, "自动同意队伍邀请",
                    "仅当本地主号与小号均在线，且邀请发起者是本地另一绑定角色", var=self.auto_accept_party_var)
+        option_row(cbody, "自动同意传送邀请",
+                   "仅当本地另一绑定角色在队伍内时自动同意；默认接受队伍内任意成员的传送邀请",
+                   var=self.auto_accept_teleport_var)
+        option_row(cbody, "传送邀请仅限本地另一角色（严格）",
+                   "关闭=宽松（队伍内任何成员的传送邀请都接受）；开启=仅当队伍里只有本地两个绑定角色时接受",
+                   var=self.auto_accept_local_only_var)
+        option_row(cbody, "确认进入副本",
+                   "匹配成功弹出进入副本确认窗后自动点「参加」；需已绑定主号和小号角色名",
+                   var=self.auto_confirm_enter_var)
+        option_row(cbody, "自动退本",
+                   "主号离开副本后自动退出小号；仅当两个绑定角色同处副本内时布防，每次离开只执行一次"
+                   " · 任务菜单键：%s" % (format_binding(self.leave_duty_menu_mods,
+                                                         self.leave_duty_menu_vk) or "未设置"),
+                   var=self.auto_leave_duty_var)
+        dl_row = tk.Frame(cbody, bg=UI_CARD)
+        dl_row.pack(fill="x", pady=(scale_px(4), scale_px(2)))
+        tk.Label(dl_row, text="执行延迟", bg=UI_CARD, fg=UI_MUTED_STRONG,
+                 font=UI_FONT_BODY).pack(side="left")
+        dl_combo = ttk.Combobox(dl_row, textvariable=self.auto_delay_mode_var, width=9,
+                                state="readonly", font=UI_FONT_BODY, style="Main.TCombobox",
+                                values=tuple(AUTO_DELAY_MODES_LABELS.values()))
+        dl_combo.pack(side="left", padx=(scale_px(6), scale_px(6)))
+        dl_combo.bind("<<ComboboxSelected>>", lambda e: self._apply_auto_duty())
+        self.auto_delay_seconds_spin = ttk.Spinbox(
+            dl_row, from_=AUTO_DELAY_MIN_SECONDS, to=AUTO_DELAY_MAX_SECONDS, increment=1,
+            width=4, textvariable=self.auto_delay_seconds_var, font=UI_FONT_BODY,
+            style="Main.TSpinbox", command=self._apply_auto_duty)
+        self.auto_delay_seconds_spin.pack(side="left")
+        self.auto_delay_seconds_spin.bind("<FocusOut>", lambda e: self._apply_auto_duty())
+        self.auto_delay_seconds_spin.bind("<MouseWheel>", self._on_delay_seconds_wheel)
+        tk.Label(dl_row, text="秒（1~10 整数）", bg=UI_CARD, fg=UI_MUTED,
+                 font=UI_FONT_SMALL).pack(side="left", padx=(scale_px(4), 0))
+        self._refresh_delay_controls()
         self.invite_state_lbl = tk.Label(cbody, textvariable=self.invite_status_var,
                                          bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
                                          justify="left", anchor="w")
         bind_wraplength(self.invite_state_lbl, cbody, margin=8)
         self._sync_optional_status_label(self.invite_state_lbl, self.invite_status_var)
-
-    def _open_key_settings(self, tab="basic"):
-        if self.key_dialog is not None:
-            try:
-                self.key_dialog.top.lift()
-                self.key_dialog._switch_tab(tab)
-                self.key_dialog.top.focus_force()
-            except Exception:
-                self.key_dialog = None
-            if self.key_dialog is not None:
-                return
-        self.key_dialog = KeySettingsDialog(self, tab)
+        self.enter_duty_state_lbl = tk.Label(cbody, textvariable=self.enter_duty_status_var,
+                                             bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
+                                             justify="left", anchor="w")
+        bind_wraplength(self.enter_duty_state_lbl, cbody, margin=8)
+        self._sync_optional_status_label(self.enter_duty_state_lbl, self.enter_duty_status_var)
+        self.leave_duty_state_lbl = tk.Label(cbody, textvariable=self.leave_duty_status_var,
+                                             bg=UI_CARD, fg=UI_MUTED, font=UI_FONT_SMALL,
+                                             justify="left", anchor="w")
+        bind_wraplength(self.leave_duty_state_lbl, cbody, margin=8)
+        self._sync_optional_status_label(self.leave_duty_state_lbl, self.leave_duty_status_var)
 
     def apply_key_settings(self, cfg):
         self.hotkey_mods = int(cfg["hotkey_mods"])
@@ -1806,6 +2010,8 @@ class App:
         self.teleport_toggle_hotkey_vk = int(cfg.get("teleport_toggle_hotkey_vk", self.teleport_toggle_hotkey_vk))
         self.teleport_mods = int(cfg.get("teleport_mods", self.teleport_mods))
         self.teleport_vk = int(cfg.get("teleport_vk", self.teleport_vk))
+        self.leave_duty_menu_mods = int(cfg.get("leave_duty_menu_mods", self.leave_duty_menu_mods))
+        self.leave_duty_menu_vk = int(cfg.get("leave_duty_menu_vk", self.leave_duty_menu_vk))
         self.follow_whitelist = sanitize_whitelist(cfg.get("follow_whitelist", []))
         self.move_keys = sanitize_move_keys(cfg.get("move_keys", self.move_keys))
         self.ground_macros = sanitize_ground_macros(cfg.get("ground_macros", self.ground_macros))
@@ -1819,6 +2025,7 @@ class App:
         self.engine.set_follow_whitelist(self.follow_whitelist)
         self.engine.set_move_keys(self.move_keys)
         self.engine.set_ground_macros(self.ground_macros)
+        self.engine.set_leave_duty_key(self.leave_duty_menu_mods, self.leave_duty_menu_vk)
         self.engine.set_auto_teleport(
             bool(self.teleport_auto_var.get()), self.teleport_mods, self.teleport_vk,
             self.teleport_profiles, self.teleport_main_name, self.teleport_alt_name,
@@ -1828,12 +2035,13 @@ class App:
         wl_desc = "、".join(format_wl_entry(m, v) for m, v in self.follow_whitelist if v) or "无"
         move_desc = "/".join(vk_display_name(v, 0, False) for v in self.move_keys if v) or "无"
         gm_count = sum(1 for s in self.ground_macros if s.get("vk"))
-        self._append_log("键位设置已更新：开始/停止=%s，跟随模式=%s，定点留守=%s，跟随宏=%s，传送菜单=%s，放行单键=空格+%s，移动键=%s，场地技能宏=%d 个" % (
+        self._append_log("键位设置已更新：开始/停止=%s，跟随模式=%s，定点留守=%s，跟随宏=%s，传送菜单=%s，任务菜单=%s，放行单键=空格+%s，移动键=%s，场地技能宏=%d 个" % (
             format_binding(self.hotkey_mods, self.hotkey_vk),
             format_binding(self.follow_hotkey_mods, self.follow_hotkey_vk),
             format_binding(self.park_hotkey_mods, self.park_hotkey_vk),
             format_binding(self.follow_macro_mods, self.follow_macro_vk),
             format_binding(self.teleport_mods, self.teleport_vk),
+            format_binding(self.leave_duty_menu_mods, self.leave_duty_menu_vk),
             wl_desc,
             move_desc,
             gm_count,
@@ -2104,8 +2312,8 @@ class App:
         return result
 
     def _route_hotkey_event(self, ev):
-        """把录制事件派发给当前活动的键位面板：内嵌（设置窗口）优先，其次独立弹窗。"""
-        dlg = getattr(self, "settings_key_dialog", None) or getattr(self, "key_dialog", None)
+        """把录制事件派发给设置窗口内的键位面板。"""
+        dlg = getattr(self, "settings_key_dialog", None)
         if dlg is None:
             return
         try:
@@ -2132,10 +2340,16 @@ class App:
                     self._update_toggle_ui()
                 elif kind == "calib":
                     self.calib_status_var.set(ev[1])
+                elif kind == "camera_calib":
+                    self.calib_camera_status_var.set(ev[1])
                 elif kind == "teleport":
                     self.teleport_status_var.set(ev[1])
                 elif kind == "invite":
                     self.invite_status_var.set(ev[1])
+                elif kind == "enter_duty":
+                    self.enter_duty_status_var.set(ev[1])
+                elif kind == "leave_duty":
+                    self.leave_duty_status_var.set(ev[1])
                 elif kind == "sync_auto_stopped":
                     self._auto_started = True
                     self._cancel_auto_start()
@@ -2175,6 +2389,10 @@ class App:
             self._refresh_pill()
         except Exception:
             pass
+        try:
+            self._refresh_sync_hint()
+        except Exception:
+            pass
         self.root.after(40, self._poll_events)
 
     # ---------- 同步开关 ----------
@@ -2209,6 +2427,13 @@ class App:
             "calib_strategy": CALIB_LABEL_TO_STRATEGY.get(
                 self.calib_strategy_var.get(), self.calib_strategy_default),
             "calib_deviation": sanitize_calib_deviation(self.calib_dev_var.get()),
+            "calib_camera_enabled": True,
+            "calib_camera_yaw_trigger_deg": self.calib_camera_thresholds["yaw_trigger"],
+            "calib_camera_yaw_dead_deg": self.calib_camera_thresholds["yaw_dead"],
+            "calib_camera_pitch_trigger_deg": self.calib_camera_thresholds["pitch_trigger"],
+            "calib_camera_pitch_dead_deg": self.calib_camera_thresholds["pitch_dead"],
+            "calib_camera_dist_trigger_pct": self.calib_camera_thresholds["dist_trigger"],
+            "calib_camera_dist_dead_pct": self.calib_camera_thresholds["dist_dead"],
             "auto_start_sync": bool(self.auto_start_var.get()),
             "ground_macros": [dict(s) for s in self.ground_macros],
             "teleport_auto": bool(self.teleport_auto_var.get()),
@@ -2227,10 +2452,17 @@ class App:
             "auto_accept_party_invite": bool(self.auto_accept_party_var.get()),
             "auto_accept_teleport_invite": bool(self.auto_accept_teleport_var.get()),
             "auto_accept_teleport_local_only": bool(self.auto_accept_local_only_var.get()),
+            "auto_confirm_enter_duty": bool(self.auto_confirm_enter_var.get()),
+            "auto_leave_duty": bool(self.auto_leave_duty_var.get()),
+            "auto_action_delay_mode": self.auto_delay_mode_default,
+            "auto_action_delay_seconds": int(self.auto_delay_seconds_default),
+            "leave_duty_menu_mods": int(self.leave_duty_menu_mods),
+            "leave_duty_menu_vk": int(self.leave_duty_menu_vk),
             "ui_scale": float(get_ui_scale()),
         })
         if not ok:
-            text = "配置保存失败：%s（当前设置仅在本次运行有效，请检查程序目录是否可写）" % err
+            diag_log("配置保存失败（原始错误）：%s" % err)
+            text = "配置保存失败：%s（当前设置仅在本次运行有效）" % describe_save_error(err)
             if text != getattr(self, "_last_save_error", None):
                 self._last_save_error = text
                 try:
@@ -2360,7 +2592,6 @@ class App:
         self._stop_api_if_needed()
         try:
             # F14：退出走统一关闭入口，结束内嵌键位面板的录制态并销毁设置窗口。
-            # （原实现只 cancel 恒为 None 的 key_dialog，_open_key_settings 已无调用方。）
             self._close_settings()
         except Exception:
             pass

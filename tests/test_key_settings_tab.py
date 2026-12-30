@@ -5,7 +5,6 @@
 root 模块级复用（同进程反复重建 Tk 解释器在 Windows 上有间歇性 Tcl 加载失败），
 窗口放屏幕外，避免测试期间弹窗打扰。
 """
-import time
 import tkinter as tk
 from types import SimpleNamespace
 
@@ -38,7 +37,6 @@ class FakeKeyApp:
     def __init__(self, root):
         self.root = root
         self.engine = FakeEngine()
-        self.key_dialog = None
         self.logs = []
 
     def _append_log(self, text):
@@ -53,35 +51,9 @@ def root(tk_root):
     return tk_root
 
 
-def test_key_settings_dialog_blocks_tab_and_shift_tab(root):
-    dlg = KeySettingsDialog(FakeKeyApp(root))
-    try:
-        for _ in range(10):
-            time.sleep(0.03)
-            dlg.top.update()
-            root.update()
-        btn = dlg.tab_btns["basic"]
-        btn.focus_force()
-        dlg.top.update()
-        root.update()
-        assert root.focus_get() == btn
-        btn.event_generate("<Tab>")
-        dlg.top.update()
-        root.update()
-        assert root.focus_get() == btn  # Tab 不移动焦点
-        btn.event_generate("<Shift-Tab>")
-        dlg.top.update()
-        root.update()
-        assert root.focus_get() == btn  # Shift-Tab 同样不移动焦点
-    finally:
-        dlg._closed = True
-        dlg.top.destroy()
-
-
 def test_embedded_dialog_blocks_only_while_key_pane_visible(root):
     host = tk.Toplevel(root)
     host.geometry("800x700+3000+2000")
-    dlg = None
     try:
         feat_a = tk.Button(host, text="功能页 A", takefocus=1)
         feat_a.pack()
@@ -114,17 +86,13 @@ def test_embedded_dialog_blocks_only_while_key_pane_visible(root):
         root.update()
         assert root.focus_get() == feat_b  # 其他页签的 Tab 遍历不受影响
     finally:
-        if dlg is not None:
-            dlg._closed = True
         host.destroy()
 
 
-def test_tab_block_only_when_key_pane_visible_when_embedded():
+def test_tab_block_only_when_key_pane_visible():
     hidden = SimpleNamespace(winfo_ismapped=lambda: False)
     shown = SimpleNamespace(winfo_ismapped=lambda: True)
     assert KeySettingsDialog._block_tab_traversal(
-        SimpleNamespace(_embedded=True, _container=hidden)) is None
+        SimpleNamespace(_container=hidden)) is None
     assert KeySettingsDialog._block_tab_traversal(
-        SimpleNamespace(_embedded=True, _container=shown)) == "break"
-    assert KeySettingsDialog._block_tab_traversal(
-        SimpleNamespace(_embedded=False)) == "break"
+        SimpleNamespace(_container=shown)) == "break"

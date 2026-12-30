@@ -5,6 +5,7 @@
 import json
 import math
 import os
+import random
 
 from .common import DEFAULT_GROUND_PLACEHOLDER, DEFAULT_MOVE_KEYS, FOLLOW_WL_SLOTS, GROUND_MACRO_SLOTS, GROUND_PLACEHOLDERS, MOVE_KEY_SLOTS, UI_SCALE_OPTIONS, VK_ESCAPE, VK_F10, VK_F12, VK_F9, VK_G, VK_SPACE, _valid_hotkey, app_dir, format_binding, hotkey_mod_bit, normalize_wl_entry
 
@@ -32,6 +33,13 @@ def default_config():
         "calib_enabled": True,
         "calib_strategy": "hybrid",
         "calib_deviation": 3.0,
+        "calib_camera_enabled": True,
+        "calib_camera_yaw_trigger_deg": 15.0,
+        "calib_camera_yaw_dead_deg": 5.0,
+        "calib_camera_pitch_trigger_deg": 20.0,
+        "calib_camera_pitch_dead_deg": 7.0,
+        "calib_camera_dist_trigger_pct": 35.0,
+        "calib_camera_dist_dead_pct": 12.0,
         "auto_start_sync": False,
         "teleport_auto": False,
         "teleport_mods": 0,
@@ -45,6 +53,12 @@ def default_config():
         "auto_accept_party_invite": True,
         "auto_accept_teleport_invite": True,
         "auto_accept_teleport_local_only": False,
+        "auto_confirm_enter_duty": False,
+        "auto_leave_duty": False,
+        "leave_duty_menu_mods": 0,
+        "leave_duty_menu_vk": 0x55,  # 默认 U：游戏默认“任务搜索器/任务菜单”键
+        "auto_action_delay_mode": "immediate",
+        "auto_action_delay_seconds": 3,
     }
 
 
@@ -67,6 +81,82 @@ def sanitize_calib_deviation(value):
     if v < 1.5 or v > 10.0:
         return CALIB_DEFAULT_DEVIATION
     return round(v, 2)
+
+
+# 自动应答（同意邀请 / 确认进入副本 / 自动退本）共用的延迟执行模式：
+# immediate=立即（默认）；fixed=固定等待 N 秒；random=每次新事件随机 1~10 秒。
+AUTO_DELAY_MODES = ("immediate", "fixed", "random")
+AUTO_DELAY_MODES_LABELS = {"immediate": "立即执行", "fixed": "固定等待", "random": "随机等待"}
+AUTO_DELAY_LABEL_TO_MODE = {v: k for k, v in AUTO_DELAY_MODES_LABELS.items()}
+AUTO_DELAY_DEFAULT_SECONDS = 3
+AUTO_DELAY_MIN_SECONDS = 1
+AUTO_DELAY_MAX_SECONDS = 10
+
+
+def sanitize_auto_delay_mode(value):
+    """延迟模式：非法值一律回落到立即执行，旧配置没有该键时也走这里。"""
+    return value if value in AUTO_DELAY_MODES else "immediate"
+
+
+def sanitize_auto_delay_seconds(value):
+    """延迟秒数：只接受 1~10 的整数（无小数点），非法/越界回落默认值。"""
+    try:
+        v = int(round(float(value)))
+    except (TypeError, ValueError):
+        return AUTO_DELAY_DEFAULT_SECONDS
+    if v < AUTO_DELAY_MIN_SECONDS or v > AUTO_DELAY_MAX_SECONDS:
+        return AUTO_DELAY_DEFAULT_SECONDS
+    return v
+
+
+def auto_delay_seconds_for(mode, seconds, rng=None):
+    """按当前模式算出本次事件需要等待的秒数：立即=0；固定=配置整数；随机=1~10 抽一次。"""
+    m = sanitize_auto_delay_mode(mode)
+    if m == "immediate":
+        return 0.0
+    if m == "fixed":
+        return float(sanitize_auto_delay_seconds(seconds))
+    rng = rng or random
+    return float(rng.randint(AUTO_DELAY_MIN_SECONDS, AUTO_DELAY_MAX_SECONDS))
+
+
+# 镜头/相机距离校准：阈值单位分别为“度”和“百分比”，触发阈值必须大于结束死区。
+# 这些键只作为内部默认值/兼容位，不暴露到界面（稳定版按实测合理值直接生效）。
+CALIB_CAMERA_LIMITS = {
+    "calib_camera_yaw_trigger_deg": (15.0, 2.0, 60.0),
+    "calib_camera_yaw_dead_deg": (5.0, 0.5, 54.0),
+    "calib_camera_pitch_trigger_deg": (20.0, 3.0, 80.0),
+    "calib_camera_pitch_dead_deg": (7.0, 0.5, 72.0),
+    "calib_camera_dist_trigger_pct": (35.0, 3.0, 100.0),
+    "calib_camera_dist_dead_pct": (12.0, 1.0, 90.0),
+}
+CALIB_CAMERA_PAIRS = (
+    ("calib_camera_yaw_trigger_deg", "calib_camera_yaw_dead_deg"),
+    ("calib_camera_pitch_trigger_deg", "calib_camera_pitch_dead_deg"),
+    ("calib_camera_dist_trigger_pct", "calib_camera_dist_dead_pct"),
+)
+
+
+def sanitize_calib_camera_value(key, value):
+    """单个镜头校准阈值：非法值回落到该键默认值，返回 (值, 是否合法)。"""
+    default, lo, hi = CALIB_CAMERA_LIMITS[key]
+    try:
+        v = float(value)
+    except Exception:
+        return default, False
+    if not math.isfinite(v) or v < lo or v > hi:
+        return default, False
+    return round(v, 2), True
+
+
+def sanitize_calib_camera_pair(trigger_key, dead_key, trigger, dead):
+    """触发阈值与结束死区成对校验：死区必须明显小于触发阈值，否则按默认比例回退。"""
+    t, t_ok = sanitize_calib_camera_value(trigger_key, trigger)
+    d, d_ok = sanitize_calib_camera_value(dead_key, dead)
+    if d >= t:
+        d = round(t * 0.5, 2)
+        d_ok = False
+    return t, d, (t_ok and d_ok)
 
 
 def sanitize_whitelist(values):
@@ -284,6 +374,67 @@ AETHERITE_CATALOG = [
 ]
 AETHERITE_BY_ID = {item[1]: item for item in AETHERITE_CATALOG}
 AETHERITE_MAP_IDS = {item[5] for item in AETHERITE_CATALOG}
+# 开阔地图（主城/野外）territory 集合：以太之光目录覆盖的地区。
+# 不在集合内的 territory（副本/室内/特殊场景）按“受限空间”处理——相机距离更容易被地形压近，
+# 距离校准用更严格的阈值。零维护：新增副本不需要更新任何表。
+OPEN_WORLD_TERRITORIES = frozenset(item[6] for item in AETHERITE_CATALOG)
+
+
+def is_open_world_territory(territory):
+    """territory 是否属于开阔地图；读不到或不在目录内一律按受限空间处理。"""
+    try:
+        return int(territory) in OPEN_WORLD_TERRITORIES
+    except (TypeError, ValueError):
+        return False
+
+
+def is_duty_territory(territory):
+    """是否副本区域：既不是开阔地图，也不是住宅区（住宅区虽受限，但仍允许自动传送/校准）。"""
+    try:
+        t = int(territory)
+    except (TypeError, ValueError):
+        return False
+    if not t:
+        return False
+    return t not in OPEN_WORLD_TERRITORIES and t not in HOUSING_TERRITORY_WARDS
+
+
+# 四大主城各只有一座可传送的以太之光，另一侧街区没有（海都上层甲板、森都旧街、沙都来生回廊、伊修加德砥柱层）。
+# 同城街区回退表：无以太之光的 MapId -> 同城有以太之光的 MapId，自动传送改为传到后者。
+CITY_BLOCK_FALLBACK = {
+    11: 12,    # 利姆萨·罗敏萨上层甲板 -> 下层甲板
+    3: 2,      # 格里达尼亚旧街 -> 新街
+    14: 13,    # 乌尔达哈来生回廊 -> 现世回廊
+    219: 218,  # 伊修加德砥柱层 -> 基础层
+}
+CITY_BLOCK_NAMES = {
+    11: "利姆萨·罗敏萨上层甲板", 12: "利姆萨·罗敏萨下层甲板",
+    3: "格里达尼亚旧街", 2: "格里达尼亚新街",
+    14: "乌尔达哈来生回廊", 13: "乌尔达哈现世回廊",
+    219: "伊修加德砥柱层", 218: "伊修加德基础层",
+}
+
+
+def city_block_group(map_id):
+    """返回该地图所属主城的街区组（两元组），不属于任何一组时返回空元组。"""
+    try:
+        m = int(map_id or 0)
+    except Exception:
+        return ()
+    for no_aetheryte, with_aetheryte in CITY_BLOCK_FALLBACK.items():
+        if m in (no_aetheryte, with_aetheryte):
+            return (no_aetheryte, with_aetheryte)
+    return ()
+
+
+def maps_share_city(map_a, map_b):
+    """两张地图是否属于同一主城的不同街区（如海都上层甲板与下层甲板）。"""
+    try:
+        b = int(map_b or 0)
+    except Exception:
+        return False
+    group = city_block_group(map_a)
+    return bool(group) and b in group
 # 静态以太之光在地图上的位置近似值（目录ID -> (地图 SizeFactor, Aetherstream X, Aetherstream Y)）；
 # 用于同地图有多个以太之光时挑离主号最近的一个；新版本部分条目数据为 0，此时退回列表顺序第一个。
 AETHERITE_COORDS = {
@@ -437,6 +588,24 @@ def _teleport_entry_matches_main(entry, main_map, main_terr):
     return bool((e_map and e_map == main_map) or (e_terr and e_terr == main_terr))
 
 
+def teleport_entry_matches_map(entry, map_id, terr):
+    """校验角色是否已落在该传送条目所在地图（落地校验用）。
+
+    与控制角色的地图无关：同城街区回退时（如主号在上层甲板、条目是下层甲板），
+    必须按条目自身的地图判断是否到达，否则会误报落点不符。
+    """
+    if not isinstance(entry, dict):
+        return False
+    try:
+        e_map = int(entry.get("map_id") or 0)
+        e_terr = int(entry.get("territory") or 0)
+        m = int(map_id or 0)
+        t = int(terr or 0)
+    except Exception:
+        return False
+    return bool((e_map and m and e_map == m) or (e_terr and t and e_terr == t))
+
+
 def resolve_teleport_target(main_snap, unlocked_ids, housing):
     """根据主号地图在主号附近找小号可见的传送目标；返回 (条目, 序号, 可见列表, 失败原因)。"""
     visible = build_teleport_visible_list(unlocked_ids, housing)
@@ -464,9 +633,23 @@ def resolve_teleport_target(main_snap, unlocked_ids, housing):
                 return entry, idx, visible, ""
         idx, entry = matches[0]
         return entry, idx, visible, ""
+    # 同城街区回退：主号在无以太之光的街区（如海都上层甲板）时，改传同城有以太之光的街区
+    fallback_map = CITY_BLOCK_FALLBACK.get(main_map)
+    if fallback_map:
+        fb_matches = [(idx, entry) for idx, entry in enumerate(visible)
+                      if not entry.get("custom") and int(entry.get("map_id") or 0) == fallback_map]
+        if fb_matches:
+            idx, entry = fb_matches[0]
+            entry = dict(entry)
+            entry["fallback_from"] = main_map
+            return entry, idx, visible, ""
     if main_map in HOUSING_MAP_NAMES:
         return None, -1, visible, "自动传送暂停：主号在住宅区（%s，地图 ID %d），小号可见列表中没有对应住宅条目" % (
             HOUSING_MAP_NAMES.get(main_map, "住宅区"), main_map)
+    if fallback_map:
+        return None, -1, visible, "自动传送暂停：主号在%s（地图 ID %d，无以太之光），小号可见列表未勾选%s的以太之光" % (
+            CITY_BLOCK_NAMES.get(main_map, "同城街区"), main_map,
+            CITY_BLOCK_NAMES.get(fallback_map, "同城街区"))
     if main_map not in AETHERITE_MAP_IDS:
         return None, -1, visible, "自动传送暂停：主号所在地图 ID %d 没有可用以太之光（可能在副本内）" % main_map
     return None, -1, visible, "自动传送暂停：主号地图 ID %d 有以太之光，但小号可见列表未勾选对应条目" % main_map
@@ -546,7 +729,9 @@ def resolve_teleport_target_from_teleport_list(controller_snap, entries):
     except Exception:
         return None, -1, len(entries), "自动传送暂停：无法读取控制角色地图信息"
     static_candidates = []
+    fallback_candidates = []
     housing_candidates = []
+    fallback_map = CITY_BLOCK_FALLBACK.get(main_map)
     pos = controller_snap.get("pos")
     for info in entries:
         try:
@@ -558,7 +743,9 @@ def resolve_teleport_target_from_teleport_list(controller_snap, entries):
         cat = AETHERITE_BY_ID.get(aid)
         if cat:
             order, _aid, name, region, zone, map_id, catalog_terr = cat
-            if (map_id == main_map) or (catalog_terr == main_terr):
+            direct = (map_id == main_map) or (catalog_terr == main_terr)
+            fallback = bool(fallback_map) and map_id == fallback_map
+            if direct or fallback:
                 coord = AETHERITE_COORDS.get(aid)
                 entry = {
                     "key": aid, "id": aid, "label": name, "zone": zone, "region": region,
@@ -569,7 +756,10 @@ def resolve_teleport_target_from_teleport_list(controller_snap, entries):
                     "custom": False,
                 }
                 dist = _teleport_entry_distance(entry, pos) if pos and len(pos) >= 3 else None
-                static_candidates.append((dist if dist is not None else 1e18, idx, entry))
+                bucket = static_candidates if direct else fallback_candidates
+                if not direct:
+                    entry["fallback_from"] = main_map
+                bucket.append((dist if dist is not None else 1e18, idx, entry))
         else:
             h = describe_teleport_housing_info(info)
             if h and (h["territory"] == main_terr or h["map_id"] == main_map):
@@ -587,9 +777,17 @@ def resolve_teleport_target_from_teleport_list(controller_snap, entries):
         housing_candidates.sort(key=lambda item: item[1])
         _d, idx, entry = housing_candidates[0]
         return entry, idx, len(entries), ""
+    if fallback_candidates:
+        fallback_candidates.sort(key=lambda item: (item[0], item[1]))
+        _d, idx, entry = fallback_candidates[0]
+        return entry, idx, len(entries), ""
     if main_map in HOUSING_MAP_NAMES:
         return None, -1, len(entries), "自动传送暂停：控制角色在住宅区（%s，地图 ID %d），被传送角色传送列表中没有对应住宅条目" % (
             HOUSING_MAP_NAMES.get(main_map, "住宅区"), main_map)
+    if fallback_map:
+        return None, -1, len(entries), "自动传送暂停：控制角色在%s（地图 ID %d，无以太之光），被传送角色传送列表中没有%s的以太之光条目" % (
+            CITY_BLOCK_NAMES.get(main_map, "同城街区"), main_map,
+            CITY_BLOCK_NAMES.get(fallback_map, "同城街区"))
     if main_map not in AETHERITE_MAP_IDS:
         return None, -1, len(entries), "自动传送暂停：控制角色所在地图 ID %d 没有可用以太之光（可能在副本内）" % main_map
     return None, -1, len(entries), "自动传送暂停：被传送角色传送列表中未找到地图 ID %d 的对应条目" % main_map
@@ -795,7 +993,7 @@ def format_ground_slot_brief(idx, slot):
         normalize_ground_placeholder(slot.get("placeholder", DEFAULT_GROUND_PLACEHOLDER)), mode)
 
 
-HOTKEY_BINDING_KEYS = ("toggle", "follow", "park", "macro", "teleport_toggle", "teleport")
+HOTKEY_BINDING_KEYS = ("toggle", "follow", "park", "macro", "teleport_toggle", "teleport", "leave_menu")
 
 BINDING_KEY_NAMES = {
     "toggle": "开始/停止同步",
@@ -804,6 +1002,7 @@ BINDING_KEY_NAMES = {
     "macro": "跟随宏键",
     "teleport_toggle": "自动过图",
     "teleport": "传送菜单键",
+    "leave_menu": "任务菜单键",
 }
 
 
@@ -933,11 +1132,20 @@ def load_config_with_issues():
         for key in ("auto_resume", "calib_enabled", "auto_start_sync",
                     "teleport_auto", "teleport_bidirectional",
                     "auto_accept_party_invite", "auto_accept_teleport_invite",
-                    "auto_accept_teleport_local_only"):
+                    "auto_accept_teleport_local_only", "calib_camera_enabled",
+                    "auto_confirm_enter_duty", "auto_leave_duty"):
             if isinstance(d.get(key), bool):
                 cfg[key] = d[key]
             elif key in d:
                 issues.append("警告：配置项 %s 类型错误，已使用默认值" % key)
+        for key, sanitize in (("auto_action_delay_mode", sanitize_auto_delay_mode),
+                              ("auto_action_delay_seconds", sanitize_auto_delay_seconds)):
+            if key not in d:
+                continue
+            raw = d.get(key)
+            cfg[key] = sanitize(raw)
+            if cfg[key] != raw:
+                issues.append("警告：配置项 %s 的值无效，已回退默认值" % key)
         gm = d.get("ground_macros", [])
         if isinstance(gm, list):
             cfg["ground_macros"] = sanitize_ground_macros(gm)
@@ -949,6 +1157,17 @@ def load_config_with_issues():
             cfg["calib_strategy"] = normalize_calib_strategy(d.get("calib_strategy"))
         if "calib_deviation" in d:
             cfg["calib_deviation"] = sanitize_calib_deviation(d.get("calib_deviation"))
+        # 镜头/相机距离校准阈值：触发阈值与死区成对校验，坏值只回退自身并提示
+        for t_key, d_key in CALIB_CAMERA_PAIRS:
+            if t_key not in d and d_key not in d:
+                continue
+            t, dead, ok = sanitize_calib_camera_pair(
+                t_key, d_key, d.get(t_key, CALIB_CAMERA_LIMITS[t_key][0]),
+                d.get(d_key, CALIB_CAMERA_LIMITS[d_key][0]))
+            cfg[t_key], cfg[d_key] = t, dead
+            if not ok:
+                issues.append("警告：配置项 %s / %s 的值无效或死区不小于触发阈值，已回退默认值"
+                              % (t_key, d_key))
         try:
             tp_mods = int(d.get("teleport_mods", 0) or 0)
             tp_vk = int(d.get("teleport_vk", 0) or 0)
@@ -959,6 +1178,17 @@ def load_config_with_issues():
             cfg["teleport_mods"], cfg["teleport_vk"] = tp_mods, tp_vk
         else:
             issues.append("警告：配置项 teleport_mods / teleport_vk 的值无效，已回退默认值")
+        # 自动退本的任务菜单键（默认 U）：0 表示未设置，自动退本会跳过并在状态行提示
+        try:
+            ld_mods = int(d.get("leave_duty_menu_mods", 0) or 0)
+            ld_vk = int(d.get("leave_duty_menu_vk", 0x55) or 0)
+        except (TypeError, ValueError, OverflowError):
+            ld_mods, ld_vk = 0, 0x55
+            issues.append("警告：配置项 leave_duty_menu_mods / leave_duty_menu_vk 格式错误，已回退默认值")
+        if not ld_vk or _valid_hotkey(ld_mods, ld_vk):
+            cfg["leave_duty_menu_mods"], cfg["leave_duty_menu_vk"] = ld_mods, ld_vk
+        else:
+            issues.append("警告：配置项 leave_duty_menu_mods / leave_duty_menu_vk 的值无效，已回退默认值")
         if isinstance(d.get("teleport_unlocked"), list):
             cfg["teleport_unlocked"] = sanitize_teleport_unlocked(d.get("teleport_unlocked"))
         if isinstance(d.get("teleport_housing"), list):
@@ -982,14 +1212,23 @@ def load_config_with_issues():
             "teleport_toggle": (cfg["teleport_toggle_hotkey_mods"], cfg["teleport_toggle_hotkey_vk"]),
             "teleport": (cfg["teleport_mods"], cfg["teleport_vk"]),
         }
+        binding_issues = validate_binding_set(
+            bindings, cfg.get("move_keys", ()), cfg.get("follow_whitelist", ()),
+            cfg.get("ground_macros", ()))
+        # 同一对键位冲突会被 validate_binding_set 双向各报一条；定点留守侧会自动停用，
+        # 提示按冲突对合并，只保留“已自动停用定点留守”那条，避免加载期重复刷屏。
+        park_conflict_others = set(
+            issue.get("other") for issue in binding_issues
+            if issue["key"] == "park" and issue.get("kind") == "duplicate")
         seen_msgs = set()
-        for issue in validate_binding_set(
-                bindings, cfg.get("move_keys", ()), cfg.get("follow_whitelist", ()),
-                cfg.get("ground_macros", ())):
+        for issue in binding_issues:
             if issue["key"] == "park":
                 cfg["park_hotkey_mods"], cfg["park_hotkey_vk"] = 0, 0
                 msg = "警告：配置项键位冲突，已自动停用定点留守 —— %s" % describe_binding_issue(issue)
             else:
+                if (issue.get("kind") == "duplicate" and issue.get("other") == "park"
+                        and issue.get("key") in park_conflict_others):
+                    continue
                 msg = "警告：配置项键位冲突 —— %s" % describe_binding_issue(issue)
             if msg in seen_msgs:
                 continue
@@ -1025,6 +1264,20 @@ def save_config(cfg):
         except Exception:
             pass
         return False, "%s: %s" % (type(e).__name__, e)
+
+
+def describe_save_error(err):
+    """把 save_config() 的原始错误归因成一句用户能看懂的话；原始异常仍由调用方写入运行日志。"""
+    text = str(err or "")
+    head = text.split(":", 1)[0].strip()
+    low = text.lower()
+    if head == "PermissionError" or "errno 13" in low or "permission denied" in low:
+        return "拒绝访问，程序目录不可写"
+    if "errno 28" in low or "no space left" in low:
+        return "磁盘已满，请清理磁盘后重试"
+    if head == "FileNotFoundError" or "errno 2" in low:
+        return "保存目录不存在，请检查程序所在目录"
+    return "写入失败，请检查程序目录是否可写"
 HOUSING_TERRITORY_WARDS = {
     339: ("海雾村", 72),
     340: ("薰衣草苗圃", 82),

@@ -4,11 +4,12 @@
 F02：日志 records/seq 由 Tk 线程写、HTTP 线程读，必须同锁快照。
 F07：engine._clients 的增删与 API 读取必须同锁，注入/恢复等慢调用留在锁外。
 """
+import gc
 import threading
 from types import SimpleNamespace
 
 from keysync.engine import SyncEngine
-from keysync.ui.app import App
+from keysync.ui.app import App, _throttle_automatic_gc
 
 
 class FakeLogHost:
@@ -166,3 +167,17 @@ def test_client_snapshot_safe_while_writer_mutates():
     for t in threads:
         t.join()
     assert not errors
+
+
+def test_automatic_gc_disabled_so_tk_objects_die_on_main_thread():
+    """自动循环 GC 必须关闭：tkinter 变量析构只能在 Tk 主线程，否则会与引擎锁互等死锁。"""
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        _throttle_automatic_gc()
+        assert gc.isenabled() is False
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()

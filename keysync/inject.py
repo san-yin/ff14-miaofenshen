@@ -236,6 +236,36 @@ def build_dinput_hook(data_addr):
     return a.finalize()
 
 
+# 传送隔离期间固定光标：数据区头部 0x48 之后尚有 0xB8 字节空闲，够放「标志 + 固定坐标」。
+CURSOR_PIN_OFFSET = 0x48     # u32 是否固定 GetCursorPos 结果
+CURSOR_STUB_OFFSET = 0x1200  # GetCursorPos 替换桩代码（数据区 0x1000~ 与 DInput 桩之后）
+
+
+def build_get_cursor_pos_stub(pin_flag_addr, orig_addr):
+    """生成 GetCursorPos 的 IAT 替换桩（x64）。
+
+    pin_flag_addr 处的 u32 为 1 时，把 lpPoint 写成固定坐标 (0,0) 并返回 TRUE；
+    否则跳回原函数。固定坐标选屏幕左上角：传送菜单在屏幕中部，不会悬停到任何列表项，
+    避免后台小号读取到主号真实光标位置、把传送列表的高亮项从键盘导航上抢走。
+    """
+    pin_flag_addr = int(pin_flag_addr)
+    orig_addr = int(orig_addr)
+    code = bytearray()
+    code += b"\x48\xB8" + struct.pack("<Q", pin_flag_addr)   # mov rax, pin_flag_addr
+    code += b"\x83\x38\x00"                                   # cmp dword ptr [rax], 0
+    code += b"\x74\x1B"                                       # je .orig (+0x1B)
+    code += b"\x48\x85\xC9"                                   # test rcx, rcx
+    code += b"\x74\x13"                                       # jz .fail (+0x13)
+    code += b"\xC7\x01" + struct.pack("<i", 0)                # mov dword ptr [rcx], 0
+    code += b"\xC7\x41\x04" + struct.pack("<i", 0)            # mov dword ptr [rcx+4], 0
+    code += b"\xB8\x01\x00\x00\x00"                           # mov eax, 1
+    code += b"\xC3"                                           # ret
+    code += b"\x31\xC0\xC3"                                   # .fail: xor eax,eax; ret（lpPoint 为空）
+    code += b"\x48\xB8" + struct.pack("<Q", orig_addr)        # .orig: mov rax, orig
+    code += b"\xFF\xE0"                                       # jmp rax
+    return bytes(code)
+
+
 _DINPUT_VT = None
 
 
@@ -457,6 +487,8 @@ class InjectedClient:
             "SetCursorPos": stub_true,
             "ReleaseCapture": stub_true,
             "SetCapture": stub_zero,
+            # 传送隔离期间固定光标坐标（桩需按模块原始函数地址动态生成，见下方循环）
+            "GetCursorPos": None,
         }
         # 需要补丁的模块：主程序 exe + dinput8.dll。
         # dinput8.dll 自身也会导入 ClipCursor/SetCursorPos/SetCapture 等光标/捕获 API，
@@ -475,6 +507,7 @@ class InjectedClient:
         except Exception:
             pass
         self.iat_summary = []
+        cursor_stub_off = CURSOR_STUB_OFFSET
         for path, mbase in modules:
             try:
                 iat_map = parse_exe_iat(path)
@@ -487,6 +520,11 @@ class InjectedClient:
                     continue
                 addr = mbase + rva
                 orig = self._read_qword(addr)
+                if stub is None:
+                    # GetCursorPos：按该模块的真实函数地址生成“隔离时返回固定坐标、否则跳回原函数”的桩
+                    stub = self.base + cursor_stub_off
+                    self._wpm(stub, build_get_cursor_pos_stub(self.data_addr + CURSOR_PIN_OFFSET, orig))
+                    cursor_stub_off += 0x80
                 op = wintypes.DWORD()
                 if not kernel32.VirtualProtectEx(h, addr, 8, 0x04, ctypes.byref(op)):
                     continue
@@ -539,6 +577,13 @@ class InjectedClient:
         self.pending_dy = 0
         self.role = role
         self.write_header(enabled=1, valid=0, ofs=0, data=0, capture=0)
+
+    def set_cursor_pin(self, enabled):
+        """传送隔离期间固定该进程读到的系统光标（GetCursorPos），避免主号鼠标移动抢走传送列表选中项。"""
+        try:
+            self._wpm(self.data_addr + CURSOR_PIN_OFFSET, struct.pack("<I", 1 if enabled else 0))
+        except Exception:
+            pass
 
     def read_valid(self):
         raw = self._rpm(self.data_addr + D_VALID, 4)
