@@ -13,6 +13,8 @@ keysync_api.json.tmp
 __pycache__/
 *.pyc
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 build/
 dist/
 
@@ -21,6 +23,3 @@ dist/
 
 # 本机自用的开发启动壳（不入库；开发时直接 pythonw ffxiv_keysync.py 亦可）
 启动开发版.cmd
-
-# 本地临时立项/内部任务文档（只在本机供 AI 执行与勾选，绝不推公开仓库）
-docs/猫爪战斗模块-立项与待办.md
