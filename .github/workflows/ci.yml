@@ -17,6 +17,10 @@ jobs:
     name: Type/Schema + Lint + Core tests
     runs-on: windows-latest
     timeout-minutes: 15
+    # Windows runner 的 stdout 默认是 cp1252：门禁脚本的中文输出会触发
+    # UnicodeEncodeError（首跑实证，红在“打印通过”而非检查本身）。强制 UTF-8 模式。
+    env:
+      PYTHONUTF8: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
