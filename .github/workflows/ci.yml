@@ -33,8 +33,22 @@ jobs:
       - name: Install dev dependencies
         run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
 
-      - name: Type check (mypy baseline; fail on new errors)
-        run: python tools/typecheck_gate.py
+      - name: Type check (mypy baseline; fail on new errors / baseline inflation)
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags origin "$BASE_REF"
+            extra=()
+            case "$PR_LABELS" in
+              *'"typecheck-baseline-approved"'*) extra+=(--allow-baseline-growth) ;;
+            esac
+            python tools/typecheck_gate.py --base FETCH_HEAD "${extra[@]}"
+          else
+            python tools/typecheck_gate.py
+          fi
 
       - name: Schema validation (config / events / telemetry / API envelopes)
         run: python tools/validate_contracts.py
