@@ -72,6 +72,13 @@ def main() -> int:
         actual[fp] += 1
         display.setdefault(fp, raw.strip())
 
+    if code == 1 and not actual:
+        print("类型检查失败：mypy 以退出码 1 结束，但没有输出任何可解析的错误行。")
+        print("这通常表示 mypy 未安装（pip install -r requirements-dev.txt）或运行异常，不得当作检查通过。")
+        print("原始输出：")
+        print(output.strip() or "(空)")
+        return 2
+
     expected = Counter(baseline)
     unexpected = actual - expected
     resolved = expected - actual

@@ -5,12 +5,25 @@
 root 模块级复用（同进程反复重建 Tk 解释器在 Windows 上有间歇性 Tcl 加载失败），
 窗口放屏幕外，避免测试期间弹窗打扰。
 """
+import time
 import tkinter as tk
 from types import SimpleNamespace
 
 import pytest
 
 from keysync.ui.dialogs import KeySettingsDialog
+
+
+def _wait_focus(root, widget, timeout=2.0):
+    """限期轮询直到焦点落到 widget；系统繁忙时 focus_force 生效有延迟（回归加等待，不加宽断言）。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        root.update()
+        if root.focus_get() == widget:
+            return True
+        time.sleep(0.01)
+    root.update()
+    return root.focus_get() == widget
 
 
 class FakeEngine:
@@ -66,9 +79,7 @@ def test_embedded_dialog_blocks_only_while_key_pane_visible(root):
         root.update()
         btn = dlg.tab_btns["basic"]
         btn.focus_force()
-        host.update()
-        root.update()
-        assert root.focus_get() == btn
+        assert _wait_focus(root, btn)
         btn.event_generate("<Tab>")
         host.update()
         root.update()
@@ -78,9 +89,7 @@ def test_embedded_dialog_blocks_only_while_key_pane_visible(root):
         host.update()
         root.update()
         feat_a.focus_force()
-        host.update()
-        root.update()
-        assert root.focus_get() == feat_a
+        assert _wait_focus(root, feat_a)
         feat_a.event_generate("<Tab>")
         host.update()
         root.update()

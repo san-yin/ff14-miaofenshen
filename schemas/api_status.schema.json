@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/san-yin/ff14-miaofenshen/schemas/api_status.schema.json",
+  "title": "GET /api/v1/status 响应契约（keysync/ui/app.py::_api_status 输出；mouse_diag/hook_timing/native_mouse/watchdog 为诊断包，整体按 object 收编）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ok", "api_version", "read_only", "time", "pid", "app", "sync",
+    "hooks", "targets", "calibration", "auto_teleport", "input", "events"
+  ],
+  "properties": {
+    "ok": { "const": true },
+    "api_version": { "const": 1 },
+    "read_only": { "const": true },
+    "time": { "type": "string", "minLength": 1 },
+    "pid": { "type": "integer", "minimum": 1 },
+    "app": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "admin"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "admin": { "type": "boolean" }
+      }
+    },
+    "sync": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "side_sync", "mouse_sync", "follow_mode", "park_active", "parked_count"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "side_sync": { "type": "boolean" },
+        "mouse_sync": { "type": "boolean" },
+        "follow_mode": { "type": "boolean" },
+        "park_active": { "type": "boolean" },
+        "parked_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "hooks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "keyboard", "mouse"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "keyboard": { "type": "boolean" },
+        "mouse": { "type": "boolean" }
+      }
+    },
+    "targets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["selected", "windows", "foreground_hwnd"],
+      "properties": {
+        "selected": { "type": "array", "items": { "$ref": "#/$defs/window_with_flags" } },
+        "windows": { "type": "array", "items": { "$ref": "#/$defs/window" } },
+        "foreground_hwnd": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "strategy", "deviation", "calibrating_count", "status"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "strategy": { "type": "string" },
+        "deviation": { "type": ["number", "null"] },
+        "calibrating_count": { "type": "integer", "minimum": 0 },
+        "status": { "type": "string" }
+      }
+    },
+    "auto_teleport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "status"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "status": { "type": "string" }
+      }
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "teleport_hold", "injected_clients", "raw_listener_alive",
+        "post_fail_count", "mouse_diag", "hook_timing", "native_mouse",
+        "keyboard_hook", "mouse_hook", "watchdog"
+      ],
+      "properties": {
+        "teleport_hold": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "injected_clients": { "type": "array", "items": { "$ref": "#/$defs/injected_client" } },
+        "raw_listener_alive": { "type": "boolean" },
+        "post_fail_count": { "type": "integer", "minimum": 0 },
+        "mouse_diag": { "type": "object" },
+        "hook_timing": { "type": "object" },
+        "native_mouse": { "type": "object" },
+        "keyboard_hook": { "type": "boolean" },
+        "mouse_hook": { "type": "boolean" },
+        "watchdog": { "type": "object" }
+      }
+    },
+    "events": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["last_seq", "retained", "oldest_seq", "last_text"],
+      "properties": {
+        "last_seq": { "type": "integer", "minimum": 0 },
+        "retained": { "type": "integer", "minimum": 0 },
+        "oldest_seq": { "type": ["integer", "null"], "minimum": 0 },
+        "last_text": { "type": "string" }
+      }
+    }
+  },
+  "$defs": {
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hwnd", "pid", "title"],
+      "properties": {
+        "hwnd": { "type": "integer", "minimum": 0 },
+        "pid": { "type": "integer", "minimum": 0 },
+        "title": { "type": "string" }
+      }
+    },
+    "window_with_flags": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hwnd", "pid", "title", "foreground"],
+      "properties": {
+        "hwnd": { "type": "integer", "minimum": 0 },
+        "pid": { "type": ["integer", "null"], "minimum": 0 },
+        "title": { "type": "string" },
+        "foreground": { "type": "boolean" }
+      }
+    },
+    "injected_client": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hwnd", "pid", "role", "rbutton_sent", "iat_summary"],
+      "properties": {
+        "hwnd": { "type": "integer", "minimum": 0 },
+        "pid": { "type": "integer", "minimum": 0 },
+        "role": { "type": "string" },
+        "rbutton_sent": { "type": "boolean" },
+        "iat_summary": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              { "type": "string" },
+              { "type": "integer", "minimum": 0 }
+            ],
+            "items": false,
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      }
+    }
+  }
+}

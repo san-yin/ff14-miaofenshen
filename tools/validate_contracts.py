@@ -3,11 +3,13 @@
 """Schema 校验门禁（v0）：用 schemas/*.json 校验核心运行期对象。
 
 只读核心模块、使用临时目录，不读取真实的 keysync_config.json，不触碰游戏进程。
+GET /api/v1/status 的契约 = 构造快照校验 + ui/app.py::_api_status 顶层键静态互核。
 用法：python tools/validate_contracts.py
 退出码：0 = 全部通过；1 = 有契约违例；2 = 工具/Schema 自身错误。
 """
 from __future__ import annotations
 
+import ast
 import json
 import sys
 import tempfile
@@ -123,7 +125,7 @@ def check_telemetry() -> int:
         {"name": "主号", "hwnd": 1},
         {"name": "小号", "hwnd": 2},
         {"label": "示例以太之光", "index_zero_based": 1, "visible_total": 3},
-        expect_house_key=["339", "28"],
+        expect_house_key=[339, 28, 1],
     )
     recorder.record_action(
         "navigate_down", True, key="num2", detail="schema gate sample", index=1, total=3
@@ -136,12 +138,95 @@ def check_telemetry() -> int:
     return 3
 
 
+def sample_status_body() -> Dict[str, Any]:
+    """按 ui/app.py::_api_status 字段结构构造的最小完整快照（离线样本，非真机数据）。"""
+    return {
+        "ok": True,
+        "api_version": 1,
+        "read_only": True,
+        "time": "2027-01-01T00:00:00+08:00",
+        "pid": 4242,
+        "app": {"name": "狒狒猫分身", "version": "contract-test", "admin": True},
+        "sync": {
+            "enabled": False, "side_sync": False, "mouse_sync": True,
+            "follow_mode": False, "park_active": False, "parked_count": 0,
+        },
+        "hooks": {"ok": True, "keyboard": True, "mouse": True},
+        "targets": {
+            "selected": [{"hwnd": 111, "pid": 222, "title": "FFXIV", "foreground": True}],
+            "windows": [{"hwnd": 111, "pid": 222, "title": "FFXIV"}],
+            "foreground_hwnd": 111,
+        },
+        "calibration": {
+            "enabled": True, "strategy": "hybrid", "deviation": 3.0,
+            "calibrating_count": 0, "status": "待机",
+        },
+        "auto_teleport": {"enabled": False, "status": "未启用"},
+        "input": {
+            "teleport_hold": [],
+            "injected_clients": [{
+                "hwnd": 111, "pid": 222, "role": "main",
+                "rbutton_sent": False, "iat_summary": [["dinput8", 2]],
+            }],
+            "raw_listener_alive": False,
+            "post_fail_count": 0,
+            "mouse_diag": {},
+            "hook_timing": {},
+            "native_mouse": {},
+            "keyboard_hook": True,
+            "mouse_hook": True,
+            "watchdog": {},
+        },
+        "events": {"last_seq": 0, "retained": 0, "oldest_seq": None, "last_text": ""},
+    }
+
+
+def _status_provider_return_keys() -> List[str]:
+    """静态提取 ui/app.py::_api_status 顶层返回字典的键，供与 Schema 互核。
+
+    防止“样本自洽”：构造快照可能漂移，但 provider 的真实顶层键以源码为准。
+    """
+    source = ROOT / "keysync" / "ui" / "app.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    found: List[List[str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_api_status":
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Dict):
+                    raw_keys: List[Any] = [
+                        k.value for k in sub.value.keys if isinstance(k, ast.Constant)
+                    ]
+                    if raw_keys and all(isinstance(k, str) for k in raw_keys):
+                        found.append([str(k) for k in raw_keys])
+    if len(found) != 1:
+        raise ContractViolation(
+            "ui/app.py::_api_status 应恰好有一个字符串键的字典字面量 return，实际 %d 个" % len(found))
+    return found[0]
+
+
+def check_status_contract() -> int:
+    """GET /api/v1/status 契约：Schema 顶层键与真实 provider 静态互核 + 构造快照校验。"""
+    schema = load_schema("api_status.schema.json")
+    provider_keys = set(_status_provider_return_keys())
+    schema_keys = set(schema.get("properties", {}))
+    missing = sorted(provider_keys - schema_keys)
+    extra = sorted(schema_keys - provider_keys)
+    if missing or extra:
+        raise ContractViolation(
+            "api_status.schema.json 与 ui/app.py::_api_status 顶层键不一致：Schema 缺 %r，多 %r"
+            % (missing, extra))
+    body = sample_status_body()
+    validate_against_schema("api_status.schema.json", body)
+    return len(body)
+
+
 def run_all() -> List[str]:
     checks = [
         ("config.default_config", check_config_default),
         ("config save → load 往返", check_config_roundtrip),
         ("api.filter_events 输出", check_events),
         ("telemetry 快照（占位/初始/完整）", check_telemetry),
+        ("api /status 契约（静态键核对 + 构造快照）", check_status_contract),
     ]
     passed: List[str] = []
     for label, check in checks:

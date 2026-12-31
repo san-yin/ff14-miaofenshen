@@ -5,6 +5,7 @@
 覆盖（全部离线、不触碰真实游戏与真实配置）：
 - 配置默认值、save → load 往返、原子保存失败回滚（模拟 PermissionError）
 - 本机只读 API：令牌/Host 鉴权、默认只读、POST 边界、health/events/teleport/info Schema
+- GET /api/v1/status：完整响应契约（对照 ui/app.py::_api_status 的静态键核对口径）
 - 遥测 unknown 语义：null 不伪装成 false/0
 
 只做离线可复现证据（单测复现 / 静态可确认）；真机项在本脚本末尾明确列为 UNEXECUTED。
@@ -123,6 +124,25 @@ def check_telemetry_unknown_semantics() -> None:
     expect(snapshot["actions"][-1]["posted"] is None, "未知投递结果必须保持 posted=null")
     contracts.validate_against_schema("api_teleport.schema.json", snapshot)
 
+    # phase 兜底值（telemetry._set_phase_locked 对空 phase 回落 "unknown"）必须在枚举内
+    recorder.set_phase("", "phase fallback: empty phase coerces to unknown")
+    contracts.validate_against_schema("api_teleport.schema.json", recorder.snapshot())
+
+    # 反向用例：house_key 旧错误形状（2 个字符串）必须被契约拒绝，防止 Schema 退回旧错误
+    stale = telemetry.TeleportTelemetry()
+    stale.begin_attempt(
+        {"name": "主号", "hwnd": 1},
+        {"name": "小号", "hwnd": 2},
+        {"label": "示例住宅", "index_zero_based": 0, "visible_total": 1},
+        expect_house_key=["339", "28"],
+    )
+    try:
+        contracts.validate_against_schema("api_teleport.schema.json", stale.snapshot())
+    except contracts.ContractViolation:
+        pass
+    else:
+        raise AcceptanceFailure("house_key 旧样本形状（2 个字符串）竟能通过契约，疑似 Schema 回退")
+
 
 def check_api_readonly_surface() -> None:
     """本机只读 API：回环实发 HTTP，校验鉴权/边界与响应 Schema。"""
@@ -130,7 +150,7 @@ def check_api_readonly_surface() -> None:
         info_path = os.path.join(tmp, "keysync_api.json")
 
         def status_provider() -> Dict[str, Any]:
-            return {"ok": True, "api_version": 1, "read_only": True, "sync": {"enabled": False}}
+            return contracts.sample_status_body()
 
         sample_records = contracts.sample_events()
 
@@ -178,6 +198,10 @@ def check_api_readonly_surface() -> None:
             status, body = request(server, "/api/v1/teleport", token=server.token)
             expect(status == 200, "teleport 应返回 200，实际 %s" % status)
             contracts.validate_against_schema("api_teleport.schema.json", body)
+
+            status, body = request(server, "/api/v1/status", token=server.token)
+            expect(status == 200, "status 应返回 200，实际 %s" % status)
+            contracts.validate_against_schema("api_status.schema.json", body)
 
             status, body = request(
                 server, "/api/v1/health", token=server.token,
