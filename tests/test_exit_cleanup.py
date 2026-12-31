@@ -80,6 +80,7 @@ def _fake_stop_engine():
     eng._running = True
     eng.invite_accepter = None
     eng.duty_helper = None
+    eng.perception_observer = None
     eng.auto_teleporter = None
     eng.calibrator = None
     eng.camera_calibrator = None

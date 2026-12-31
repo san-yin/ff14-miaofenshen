@@ -16,6 +16,7 @@ from .config import CALIB_DEFAULT_DEVIATION, HOUSING_MAP_NAMES, HOUSING_TERRITOR
 from .inject import InjectedClient, discover_dinput_vtables, probe_target_vtable
 from .memory import CALIB_BLOCKED_VKS, CALIB_CONNECT_BACKOFF, CALIB_READ_BACKOFF, CALIB_STOP_DIST, CALIB_STUCK_COOLDOWN, CALIB_SWITCH_GRACE, CALIB_TICK, CALIB_TRAIL_GAP, CALIB_TRAIL_MAX_AGE, CALIB_TURN_PIVOT, CALIB_TURN_START, CALIB_TURN_STOP, CALIB_TURN_WALK_ON, FF14Memory, INVITE_CONFIRM_POLL, INVITE_CONFIRM_RETRIES, INVITE_CONFIRM_VK, INVITE_CONFIRM_WAIT, INVITE_RETRY_GAP, INVITE_SELECT_GAP, INVITE_SELECT_PRESSES, INVITE_SELECT_VK, INVITE_STABLE_READS, INVITE_STATUS_HOLD, INVITE_TICK, TELEPORT_CLOSE_WAIT, TELEPORT_CONFIRM_RETRIES, TELEPORT_CONFIRM_WAIT, TELEPORT_FAIL_COOLDOWN, TELEPORT_LAND_TIMEOUT, TELEPORT_MENU_TIMEOUT, TELEPORT_NAV_DOWN_VK, TELEPORT_NAV_GAP, TELEPORT_NAV_HOLD, TELEPORT_NAV_OK_VK, TELEPORT_NAV_RETRIES, TELEPORT_NAV_SETTLE, TELEPORT_OPEN_WAIT, TELEPORT_RETRY_GRACE, TELEPORT_SELECTION_TIMEOUT, TELEPORT_STABLE, TELEPORT_TICK, TELEPORT_FLAG_STALE, VK_LEFT, VK_RIGHT, VK_W, _wrap_pi, parse_select_yesno_prompt
 from .telemetry import TeleportTelemetry
+from .perception_observer import PerceptionObserver
 from .memory import (CAMERA_ABORT_COOLDOWN, CAMERA_ALIGN_ROUNDS, CAMERA_ALIGN_TIMEOUT,
                      CAMERA_CONFIRM, CAMERA_DIST_ALIGN_RANGE, CAMERA_DIST_DEAD_RATIO,
                      CAMERA_DIST_CONFIRM, CAMERA_DIST_COOLDOWN, CAMERA_DIST_EPS,
@@ -299,6 +300,9 @@ class SyncEngine:
         self.auto_action_delay_mode = "immediate"
         self.auto_action_delay_seconds = 3
         self._auto_delay_epoch = 0  # 延迟模式/秒数每次变化 +1，各流程据此取消未执行的等待
+        # 只读感知后台观测（默认关；只读采样写诊断日志，不参与任何同步/自动判断）
+        self.perception_enabled = False
+        self.perception_observer = None
 
         self._running = False
         self._hook_thread = None
@@ -338,6 +342,8 @@ class SyncEngine:
         self.invite_accepter.start()
         self.duty_helper = AutoDutyHelper(self)
         self.duty_helper.start()
+        self.perception_observer = PerceptionObserver(self)
+        self.perception_observer.start()
         self._start_raw_listener()
         self._sync_thread = threading.Thread(target=self._sync_worker_loop, name="keysync-mouse-sync", daemon=True)
         self._sync_thread.start()
@@ -367,6 +373,9 @@ class SyncEngine:
         if self.duty_helper is not None:
             self.duty_helper.stop()
             self.duty_helper = None
+        if self.perception_observer is not None:
+            self.perception_observer.stop()
+            self.perception_observer = None
         if self.auto_teleporter is not None:
             self.auto_teleporter.stop()
             self.auto_teleporter = None
@@ -493,6 +502,11 @@ class SyncEngine:
                 self._auto_delay_epoch += 1
             self.auto_action_delay_mode = mode
             self.auto_action_delay_seconds = seconds
+
+    def set_perception(self, enabled):
+        """只读感知后台观测开关（界面线程调用）；关闭时观测线程只睡不读，不触碰任何同步状态。"""
+        with self.lock:
+            self.perception_enabled = bool(enabled)
 
     def set_leave_duty_key(self, mods, vk):
         """自动退本的任务菜单键（界面线程调用）；vk=0 表示未设置，退本会跳过并在状态行提示。"""

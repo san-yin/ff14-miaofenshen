@@ -59,6 +59,7 @@ def default_config():
         "leave_duty_menu_vk": 0x55,  # 默认 U：游戏默认“任务搜索器/任务菜单”键
         "auto_action_delay_mode": "immediate",
         "auto_action_delay_seconds": 3,
+        "perception_enabled": False,  # 只读感知后台观测（默认关；只写诊断日志，不影响同步）
     }
 
 
@@ -1133,7 +1134,7 @@ def load_config_with_issues():
                     "teleport_auto", "teleport_bidirectional",
                     "auto_accept_party_invite", "auto_accept_teleport_invite",
                     "auto_accept_teleport_local_only", "calib_camera_enabled",
-                    "auto_confirm_enter_duty", "auto_leave_duty"):
+                    "auto_confirm_enter_duty", "auto_leave_duty", "perception_enabled"):
             if isinstance(d.get(key), bool):
                 cfg[key] = d[key]
             elif key in d:
