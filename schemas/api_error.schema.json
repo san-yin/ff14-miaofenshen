@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/san-yin/ff14-miaofenshen/schemas/api_error.schema.json",
+  "title": "本机维护接口错误响应信封",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ok", "error"],
+  "properties": {
+    "ok": { "const": false },
+    "error": { "type": "string", "minLength": 1 }
+  }
+}

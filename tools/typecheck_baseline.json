@@ -1,0 +1,7 @@
+{
+  "keysync/common.py::assignment::Incompatible types in assignment (expression has type \"None\", variable has type \"WinDLL\")": 1,
+  "keysync/common.py::var-annotated::Need type annotation for \"_ICONIC_GUARD_REFS\" (hint: \"_ICONIC_GUARD_REFS: list[<type>] = ...\")": 1,
+  "keysync/inject.py::var-annotated::Need type annotation for \"_IAT_CACHE\" (hint: \"_IAT_CACHE: dict[<type>, <type>] = ...\")": 1,
+  "keysync/memory.py::var-annotated::Need type annotation for \"_LAST_DETECTED_CHARACTERS\" (hint: \"_LAST_DETECTED_CHARACTERS: list[<type>] = ...\")": 1,
+  "keysync/memory.py::var-annotated::Need type annotation for \"_PREPARE_CACHE\" (hint: \"_PREPARE_CACHE: dict[<type>, <type>] = ...\")": 1
+}

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/san-yin/ff14-miaofenshen/schemas/api_events.schema.json",
+  "title": "GET /api/v1/events 响应契约（api.filter_events 输出 + HTTP 层附加的 pid）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ok", "api_version", "events", "last_seq", "oldest_seq",
+    "truncated", "evicted_before_oldest"
+  ],
+  "properties": {
+    "ok": { "const": true },
+    "api_version": { "const": 1 },
+    "pid": { "type": "integer", "minimum": 1 },
+    "events": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/event" }
+    },
+    "last_seq": { "type": "integer", "minimum": 0 },
+    "oldest_seq": { "type": ["integer", "null"], "minimum": 0 },
+    "truncated": { "type": "boolean" },
+    "evicted_before_oldest": { "type": "boolean" }
+  },
+  "$defs": {
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "time", "ts", "level", "text", "count", "resolved"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 0 },
+        "time": { "type": "string" },
+        "ts": { "type": "number" },
+        "level": { "type": "string" },
+        "text": { "type": "string" },
+        "count": { "type": "integer", "minimum": 1 },
+        "resolved": { "type": "boolean" }
+      }
+    }
+  }
+}

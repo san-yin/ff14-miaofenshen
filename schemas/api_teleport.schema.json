@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/san-yin/ff14-miaofenshen/schemas/api_teleport.schema.json",
+  "title": "GET /api/v1/teleport 响应契约（TeleportTelemetry 快照 / unavailable 占位 + HTTP 层包装字段）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "telemetry_version", "phase", "phase_reason", "phase_since", "phase_history",
+    "active_attempt", "last_attempt", "actions", "last_action_seq",
+    "ui_observation"
+  ],
+  "properties": {
+    "ok": { "const": true },
+    "api_version": { "const": 1 },
+    "read_only": { "const": true },
+    "time": { "type": "string", "minLength": 1 },
+    "pid": { "type": "integer", "minimum": 1 },
+    "telemetry_version": { "const": 1 },
+    "available": { "type": "boolean" },
+    "reason": { "type": "string" },
+    "phase": {
+      "type": "string",
+      "enum": [
+        "idle", "disabled", "paused", "waiting", "debouncing", "cooling_down",
+        "preparing", "opening_menu", "resetting_menu", "navigating", "confirming",
+        "waiting_landing", "succeeded", "failed", "cancelled", "unavailable"
+      ]
+    },
+    "phase_reason": { "type": "string" },
+    "phase_since": { "type": "string" },
+    "phase_history": {
+      "type": "array",
+      "maxItems": 48,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at", "phase", "reason"],
+        "properties": {
+          "at": { "type": "string" },
+          "phase": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "active_attempt": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/attempt" }] },
+    "last_attempt": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/attempt" }] },
+    "actions": {
+      "type": "array",
+      "maxItems": 128,
+      "items": { "$ref": "#/$defs/action" }
+    },
+    "last_action_seq": { "type": "integer", "minimum": 0 },
+    "ui_observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "observed", "menu_open", "selected_index", "selected_aetheryte_id",
+        "confidence", "source", "reason"
+      ],
+      "properties": {
+        "observed": { "type": "boolean" },
+        "menu_open": { "type": ["boolean", "null"] },
+        "selected_index": { "type": ["integer", "null"], "minimum": 0 },
+        "selected_aetheryte_id": { "type": ["integer", "null"], "minimum": 0 },
+        "confidence": { "type": "string", "enum": ["high", "medium", "unknown"] },
+        "source": { "type": "string" },
+        "reason": { "type": "string" }
+      }
+    },
+    "active": { "type": "boolean" },
+    "worker_running": { "type": "boolean" },
+    "sync_enabled": { "type": "boolean" },
+    "auto_enabled": { "type": "boolean" },
+    "paused": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["follow_mode", "park_active"],
+      "properties": {
+        "follow_mode": { "type": "boolean" },
+        "park_active": { "type": "boolean" }
+      }
+    },
+    "targets_count": { "type": "integer", "minimum": 0 },
+    "hold_targets": { "type": "array", "items": { "type": "integer" } },
+    "configured": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["main_bound", "alt_bound", "teleport_hotkey_set"],
+      "properties": {
+        "main_bound": { "type": "boolean" },
+        "alt_bound": { "type": "boolean" },
+        "teleport_hotkey_set": { "type": "boolean" }
+      }
+    },
+    "bidirectional": { "type": "boolean" },
+    "status_text": { "type": "string" },
+    "cooldown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["active", "seconds_remaining"],
+      "properties": {
+        "active": { "type": "boolean" },
+        "seconds_remaining": { "type": "number", "minimum": 0 }
+      }
+    }
+  },
+  "$defs": {
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "at", "kind", "posted", "key", "detail"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "at": { "type": "string" },
+        "kind": { "type": "string" },
+        "posted": { "type": ["boolean", "null"] },
+        "key": { "type": "string" },
+        "detail": { "type": "string" },
+        "index_zero_based": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "attempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "started_at", "finished_at", "outcome", "stage", "stage_reason",
+        "stage_changed_at", "reason", "controller", "target", "destination",
+        "list_source", "housing_mode", "expect_house_key", "action_count", "last_action"
+      ],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "started_at": { "type": "string" },
+        "finished_at": { "type": ["string", "null"] },
+        "outcome": { "type": "string", "enum": ["running", "succeeded", "failed", "cancelled"] },
+        "stage": { "type": "string" },
+        "stage_reason": { "type": "string" },
+        "stage_changed_at": { "type": "string" },
+        "reason": { "type": "string" },
+        "controller": { "type": "object" },
+        "target": { "type": "object" },
+        "destination": { "type": "object" },
+        "list_source": { "type": "string" },
+        "housing_mode": { "type": "boolean" },
+        "expect_house_key": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } }
+          ]
+        },
+        "action_count": { "type": "integer", "minimum": 0 },
+        "last_action": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/action" }] }
+      }
+    }
+  }
+}

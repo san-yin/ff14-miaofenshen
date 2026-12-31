@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/san-yin/ff14-miaofenshen/schemas/config.schema.json",
+  "title": "keysync_config.json（default_config / load_config_with_issues / save_config 的输出契约）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "hotkey_mods", "hotkey_vk",
+    "follow_hotkey_mods", "follow_hotkey_vk",
+    "park_hotkey_mods", "park_hotkey_vk",
+    "follow_macro_mods", "follow_macro_vk",
+    "teleport_toggle_hotkey_mods", "teleport_toggle_hotkey_vk",
+    "follow_whitelist", "move_keys", "auto_resume", "ground_macros", "ui_scale",
+    "calib_enabled", "calib_strategy", "calib_deviation",
+    "calib_camera_enabled",
+    "calib_camera_yaw_trigger_deg", "calib_camera_yaw_dead_deg",
+    "calib_camera_pitch_trigger_deg", "calib_camera_pitch_dead_deg",
+    "calib_camera_dist_trigger_pct", "calib_camera_dist_dead_pct",
+    "auto_start_sync", "teleport_auto", "teleport_mods", "teleport_vk",
+    "teleport_unlocked", "teleport_housing", "teleport_profiles",
+    "teleport_main_name", "teleport_alt_name", "teleport_bidirectional",
+    "auto_accept_party_invite", "auto_accept_teleport_invite",
+    "auto_accept_teleport_local_only",
+    "auto_confirm_enter_duty", "auto_leave_duty",
+    "leave_duty_menu_mods", "leave_duty_menu_vk",
+    "auto_action_delay_mode", "auto_action_delay_seconds"
+  ],
+  "properties": {
+    "hotkey_mods": { "type": "integer", "minimum": 0 },
+    "hotkey_vk": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "follow_hotkey_mods": { "type": "integer", "minimum": 0 },
+    "follow_hotkey_vk": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "park_hotkey_mods": { "type": "integer", "minimum": 0 },
+    "park_hotkey_vk": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "follow_macro_mods": { "type": "integer", "minimum": 0 },
+    "follow_macro_vk": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "teleport_toggle_hotkey_mods": { "type": "integer", "minimum": 0 },
+    "teleport_toggle_hotkey_vk": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "follow_whitelist": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "move_keys": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+    },
+    "auto_resume": { "type": "boolean" },
+    "ground_macros": {
+      "type": "array",
+      "maxItems": 8,
+      "items": { "$ref": "#/$defs/ground_macro" }
+    },
+    "ui_scale": { "type": "number", "enum": [0.8, 0.9, 1.0] },
+    "calib_enabled": { "type": "boolean" },
+    "calib_strategy": { "type": "string", "enum": ["hybrid", "direct"] },
+    "calib_deviation": { "type": "number", "minimum": 1.5, "maximum": 10.0 },
+    "calib_camera_enabled": { "type": "boolean" },
+    "calib_camera_yaw_trigger_deg": { "type": "number", "minimum": 2.0, "maximum": 60.0 },
+    "calib_camera_yaw_dead_deg": { "type": "number", "minimum": 0.5, "maximum": 54.0 },
+    "calib_camera_pitch_trigger_deg": { "type": "number", "minimum": 3.0, "maximum": 80.0 },
+    "calib_camera_pitch_dead_deg": { "type": "number", "minimum": 0.5, "maximum": 72.0 },
+    "calib_camera_dist_trigger_pct": { "type": "number", "minimum": 3.0, "maximum": 100.0 },
+    "calib_camera_dist_dead_pct": { "type": "number", "minimum": 1.0, "maximum": 90.0 },
+    "auto_start_sync": { "type": "boolean" },
+    "teleport_auto": { "type": "boolean" },
+    "teleport_mods": { "type": "integer", "minimum": 0 },
+    "teleport_vk": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "teleport_unlocked": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "integer", "minimum": 1 }
+    },
+    "teleport_housing": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "teleport_profiles": {
+      "type": "object",
+      "maxProperties": 20,
+      "additionalProperties": { "$ref": "#/$defs/teleport_profile" }
+    },
+    "teleport_main_name": { "type": "string", "maxLength": 64 },
+    "teleport_alt_name": { "type": "string", "maxLength": 64 },
+    "teleport_bidirectional": { "type": "boolean" },
+    "auto_accept_party_invite": { "type": "boolean" },
+    "auto_accept_teleport_invite": { "type": "boolean" },
+    "auto_accept_teleport_local_only": { "type": "boolean" },
+    "auto_confirm_enter_duty": { "type": "boolean" },
+    "auto_leave_duty": { "type": "boolean" },
+    "leave_duty_menu_mods": { "type": "integer", "minimum": 0 },
+    "leave_duty_menu_vk": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "auto_action_delay_mode": { "type": "string", "enum": ["immediate", "fixed", "random"] },
+    "auto_action_delay_seconds": { "type": "integer", "minimum": 1, "maximum": 10 }
+  },
+  "$defs": {
+    "ground_macro": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "mods", "vk", "placeholder", "passthrough"],
+      "properties": {
+        "label": { "type": "string" },
+        "mods": { "type": "integer", "minimum": 0 },
+        "vk": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "placeholder": { "type": "string" },
+        "passthrough": { "type": "boolean" }
+      }
+    },
+    "teleport_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unlocked", "housing"],
+      "properties": {
+        "unlocked": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "housing": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}

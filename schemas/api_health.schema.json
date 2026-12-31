@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/san-yin/ff14-miaofenshen/schemas/api_health.schema.json",
+  "title": "GET /api/v1/health 响应契约",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ok", "api_version", "read_only", "test_actions", "pid", "time"],
+  "properties": {
+    "ok": { "const": true },
+    "api_version": { "const": 1 },
+    "read_only": { "type": "boolean" },
+    "test_actions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "enum": ["sync", "side"] }
+    },
+    "pid": { "type": "integer", "minimum": 1 },
+    "time": { "type": "string", "minLength": 1 }
+  }
+}

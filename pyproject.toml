@@ -1,0 +1,21 @@
+# 最小可执行门禁 v0：只放静态检查配置，不改变运行期依赖（仍为纯标准库）。
+
+[tool.ruff]
+target-version = "py38"
+extend-exclude = ["build", "dist", ".pytest_cache"]
+
+[tool.ruff.lint]
+# 默认规则集（E4/E7/E9/F）：语法错误、明显错误与未定义名/未用导入。
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# 兼容层有意使用星号聚合导出。
+"ffxiv_keysync.py" = ["F405"]
+# Win32 RECT 惯例变量名 l/t/r/b（历史代码，不改业务实现）。
+"keysync/common.py" = ["E741"]
+
+[tool.mypy]
+# 运行期仍声明 Python 3.8+；mypy 1.20 已不支持 3.8 目标，这里按 CI 的 Python 3.11 检查。
+files = ["keysync", "tools", "ffxiv_keysync.py"]
+ignore_missing_imports = true
+exclude = ["(^|/)build/"]

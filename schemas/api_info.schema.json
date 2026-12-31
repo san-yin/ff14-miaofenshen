@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/san-yin/ff14-miaofenshen/schemas/api_info.schema.json",
+  "title": "keysync_api.json 运行时信息文件契约（含令牌，内容不得进入日志/CI 输出）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api", "api_version", "read_only", "test_actions", "host", "port",
+    "token", "pid", "app", "app_version", "started_at", "url"
+  ],
+  "properties": {
+    "api": { "const": "keysync-local" },
+    "api_version": { "const": 1 },
+    "read_only": { "type": "boolean" },
+    "test_actions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "enum": ["sync", "side"] }
+    },
+    "host": { "const": "127.0.0.1" },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "token": { "type": "string", "minLength": 32 },
+    "pid": { "type": "integer", "minimum": 1 },
+    "app": { "type": "string" },
+    "app_version": { "type": "string" },
+    "started_at": { "type": "string", "minLength": 1 },
+    "url": { "type": "string", "pattern": "^http://127\\.0\\.0\\.1:[0-9]+$" }
+  }
+}
