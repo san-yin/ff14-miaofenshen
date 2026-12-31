@@ -24,11 +24,11 @@ def test_all_schema_files_are_valid_2020_12():
 
 
 def test_config_default_matches_schema():
-    assert contracts.check_config_default() == 44
+    assert contracts.check_config_default() == 45
 
 
 def test_config_roundtrip_matches_schema():
-    assert contracts.check_config_roundtrip() == 44
+    assert contracts.check_config_roundtrip() == 45
 
 
 def test_events_projection_matches_schema():

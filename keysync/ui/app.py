@@ -129,6 +129,8 @@ class App:
             cfg.get("auto_action_delay_mode", "immediate"))
         self.auto_delay_seconds_default = sanitize_auto_delay_seconds(
             cfg.get("auto_action_delay_seconds", AUTO_DELAY_DEFAULT_SECONDS))
+        # 只读感知后台观测（默认关闭；只写诊断日志，不影响同步）
+        self.perception_enabled_default = bool(cfg.get("perception_enabled", False))
         # F13：旧版传送配置迁移只在 load_config_with_issues() 里做一次，这里只消费规范化结果
         self.teleport_profiles = cfg.get("teleport_profiles", {})
         self.auto_resume_default = bool(cfg.get("auto_resume", True))
@@ -171,6 +173,7 @@ class App:
             self.auto_confirm_enter_default, self.auto_leave_duty_default,
             self.auto_delay_mode_default, self.auto_delay_seconds_default)
         self.engine.set_leave_duty_key(self.leave_duty_menu_mods, self.leave_duty_menu_vk)
+        self.engine.set_perception(self.perception_enabled_default)
 
         self.teleport_dialog = None
         self._guide_modal = None
@@ -201,6 +204,7 @@ class App:
         self.mouse_var = tk.BooleanVar(value=True)
         self.auto_resume_var = tk.BooleanVar(value=self.auto_resume_default)
         self.auto_start_var = tk.BooleanVar(value=self.auto_start_sync)
+        self.perception_var = tk.BooleanVar(value=self.perception_enabled_default)
         self.calib_var = tk.BooleanVar(value=self.calib_enabled_default)
         self.calib_dev_var = tk.StringVar(value="%.1f" % self.calib_deviation_default)
         self.calib_strategy_var = tk.StringVar(
@@ -1043,6 +1047,7 @@ class App:
         self.mouse_var.trace_add("write", lambda *a: self._apply_mouse_sync())
         self.auto_resume_var.trace_add("write", lambda *a: self._apply_auto_resume())
         self.auto_start_var.trace_add("write", lambda *a: self._apply_auto_start())
+        self.perception_var.trace_add("write", lambda *a: self._apply_perception())
         self.calib_var.trace_add("write", lambda *a: self._apply_calib())
         self.teleport_auto_var.trace_add("write", lambda *a: self._apply_auto_teleport())
         self.auto_accept_party_var.trace_add("write", lambda *a: self._apply_auto_accept())
@@ -1099,6 +1104,14 @@ class App:
         self.calib_dev_var.set("%.1f" % dev)
         self.engine.set_calib(bool(self.calib_var.get()), strategy, dev)
         self._save_config()
+
+    def _apply_perception(self):
+        """只读感知后台观测开关（默认关闭；仅低频只读采样写诊断日志，不影响同步与操作）。"""
+        on = bool(self.perception_var.get())
+        self.perception_enabled_default = on
+        self.engine.set_perception(on)
+        self._save_config()
+        self._append_log("只读感知观测已%s（只写诊断日志，不发送任何输入）" % ("开启" if on else "关闭"))
 
     def _apply_auto_teleport(self):
         """应用跨图自动传送开关与配置。"""
@@ -1873,6 +1886,9 @@ class App:
         option_row(cbody, "同步鼠标视角与滚轮", "右键拖动转镜头 · 滚轮缩放", var=self.mouse_var)
         option_row(cbody, "启动时自动开始同步（延迟 5 秒）",
                    "默认关闭；开启后识别到 2 个 FF14 窗口再等约 5 秒自动开启", var=self.auto_start_var)
+        option_row(cbody, "只读感知观测（实验）",
+                   "默认关闭；开启后仅低频只读战斗状态并写诊断日志（keysync_diag.log），不发送输入、不影响同步",
+                   var=self.perception_var)
 
         section_title(cbody, "跟随模式")
         fr = tk.Frame(cbody, bg=UI_CARD)
@@ -2435,6 +2451,7 @@ class App:
             "calib_camera_dist_trigger_pct": self.calib_camera_thresholds["dist_trigger"],
             "calib_camera_dist_dead_pct": self.calib_camera_thresholds["dist_dead"],
             "auto_start_sync": bool(self.auto_start_var.get()),
+            "perception_enabled": bool(self.perception_var.get()),
             "ground_macros": [dict(s) for s in self.ground_macros],
             "teleport_auto": bool(self.teleport_auto_var.get()),
             "teleport_mods": self.teleport_mods,

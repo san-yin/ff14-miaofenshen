@@ -23,7 +23,8 @@
     "auto_accept_teleport_local_only",
     "auto_confirm_enter_duty", "auto_leave_duty",
     "leave_duty_menu_mods", "leave_duty_menu_vk",
-    "auto_action_delay_mode", "auto_action_delay_seconds"
+    "auto_action_delay_mode", "auto_action_delay_seconds",
+    "perception_enabled"
   ],
   "properties": {
     "hotkey_mods": { "type": "integer", "minimum": 0 },
@@ -98,7 +99,8 @@
     "leave_duty_menu_mods": { "type": "integer", "minimum": 0 },
     "leave_duty_menu_vk": { "type": "integer", "minimum": 0, "maximum": 255 },
     "auto_action_delay_mode": { "type": "string", "enum": ["immediate", "fixed", "random"] },
-    "auto_action_delay_seconds": { "type": "integer", "minimum": 1, "maximum": 10 }
+    "auto_action_delay_seconds": { "type": "integer", "minimum": 1, "maximum": 10 },
+    "perception_enabled": { "type": "boolean" }
   },
   "$defs": {
     "ground_macro": {
