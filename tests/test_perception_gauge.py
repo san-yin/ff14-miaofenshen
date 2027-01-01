@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """职业量谱解析的合成样本测试（不依赖游戏进程，也不依赖命令行探针脚本）。
 
-真机验证状态：白魔(24)/忍者(30)/兽王(43) 已真机核对；其余职业仅本文件的合成样本。
+真机验证状态：白魔(24)/忍者(30)/兽王(43)/骑士(19)/战士(21)/绝枪(37)/学者(28)/贤者(40)/占星(33) 已真机核对；暗黑(32) 部分核对；其余职业仅本文件的合成样本。
 """
 import os
 import struct
@@ -24,7 +24,7 @@ def _gauge_union():
 
 ALL_JOB_GAUGES = {
     19: "Paladin", 20: "Monk", 21: "Warrior", 22: "Dragoon", 23: "Bard",
-    24: "WhiteMage", 25: "BlackMage", 26: "Summoner", 27: "Scholar",
+    24: "WhiteMage", 25: "BlackMage", 27: "Summoner", 28: "Scholar",
     30: "Ninja", 31: "Machinist", 32: "DarkKnight", 33: "Astrologian",
     34: "Samurai", 35: "RedMage", 37: "Gunbreaker", 38: "Dancer",
     39: "Reaper", 40: "Sage", 41: "Viper", 42: "Pictomancer",
@@ -61,6 +61,8 @@ def test_decode_gauge_unsupported_job_keeps_raw():
     # 青魔（36）没有职业量谱结构，保留原始头字节
     out = pc.decode_gauge(36, bytearray(pc.GAUGE_UNION_SIZE))
     assert out["supported"] is False and len(out["raw_head"]) == 0x30
+    # 秘术师基础职业（26）无独立职业量谱，不应挂到召唤/学者上
+    assert pc.decode_gauge(26, bytearray(pc.GAUGE_UNION_SIZE))["supported"] is False
 
 
 def test_decode_job_gauge_manager_bad_classjob():
@@ -83,7 +85,7 @@ def test_healer_gauges_values():
     u[0x09] = 55
     _put(u, 0x0A, "h", 1200)
     u[0x0C] = 1
-    out = pc.decode_gauge(27, u)
+    out = pc.decode_gauge(28, u)
     assert (out["aetherflow"], out["fairy_gauge"],
             out["seraph_timer_raw"], out["dismissed_fairy"]) == (2, 55, 1200, 1)
 
@@ -126,7 +128,7 @@ def test_magic_dps_gauges_values():
     u[0x0D] = 4
     u[0x0E] = (5 << 2) | 2
     u[0x0F] = 0x60
-    out = pc.decode_gauge(26, u)
+    out = pc.decode_gauge(27, u)
     assert (out["summon_timer_raw"], out["attunement_timer_raw"],
             out["return_summon"], out["return_summon_glam"]) == (5000, 15000, 23, 4)
     assert (out["attunement_type"], out["attunement_count"], out["aether_flags"]) == (2, 5, 0x60)
@@ -172,6 +174,11 @@ def test_ranged_gauges_values():
     assert (out["overheat_time_remaining_raw"], out["summon_time_remaining_raw"]) == (4000, 12000)
     assert (out["heat"], out["battery"], out["last_summon_battery_power"],
             out["timer_active"]) == (50, 60, 60, 1)
+
+    # 召唤机器人时 TimerActive=2（真机实测枚举 0/1/2）
+    u[0x0F] = 2
+    out = pc.decode_gauge(31, u)
+    assert out["timer_active"] == 2 and not out.get("anomalies")
 
     u = _gauge_union()
     u[0x08] = 4

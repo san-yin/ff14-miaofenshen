@@ -168,7 +168,7 @@ def test_compact_line_contains_core_fields():
 
 def test_compact_line_new_job_gauge_hides_raw_timers():
     snap = _snap()
-    snap["sections"]["job_gauge"] = {"readable": True, "classjob": 27, "gauge": {
+    snap["sections"]["job_gauge"] = {"readable": True, "classjob": 28, "gauge": {
         "supported": True, "job": "Scholar", "aetherflow": 2, "fairy_gauge": 55,
         "seraph_timer_raw": 1200, "dismissed_fairy": 1}}
     line = po.compact_perception_line(snap)
