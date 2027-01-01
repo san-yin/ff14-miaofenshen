@@ -842,7 +842,8 @@ def decode_mch_gauge(union):
         ("heat", 0x0C, "u8", 0, 100),
         ("battery", 0x0D, "u8", 0, 100),
         ("last_summon_battery_power", 0x0E, "u8", 0, 100),
-        ("timer_active", 0x0F, "u8", 0, 1),
+        # 真机实测为枚举：0=无、1=过热计时、2=召唤计时
+        ("timer_active", 0x0F, "u8", 0, 2),
     ))
 
 
@@ -999,7 +1000,7 @@ def decode_gnb_gauge(union):
     ))
 
 
-# 职业 ID -> 量谱解析器（ClassJob 表编号；43=兽王，编号已核对，未真机验证）
+# 职业 ID -> 量谱解析器（ClassJob 表编号；27=召唤、28=学者、43=兽王，已真机核对）
 _GAUGE_DECODERS = {
     19: decode_pld_gauge,
     20: decode_mnk_gauge,
@@ -1008,8 +1009,8 @@ _GAUGE_DECODERS = {
     23: decode_brd_gauge,
     24: decode_whm_gauge,
     25: decode_blm_gauge,
-    26: decode_smn_gauge,
-    27: decode_sch_gauge,
+    27: decode_smn_gauge,
+    28: decode_sch_gauge,
     30: decode_nin_gauge,
     31: decode_mch_gauge,
     32: decode_drk_gauge,

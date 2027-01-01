@@ -389,10 +389,10 @@ def test_target_status_text_missing_is_empty():
     assert rp._target_statuses_text({"count": 0, "statuses": []}) == " buff=无"
 
 
-# -------------------- 各职业量谱（全部合成样本，未真机验证） --------------------
+# -------------------- 各职业量谱（解析器合成样本；真机状态见取证方案） --------------------
 ALL_JOB_GAUGES = {
     19: "Paladin", 20: "Monk", 21: "Warrior", 22: "Dragoon", 23: "Bard",
-    24: "WhiteMage", 25: "BlackMage", 26: "Summoner", 27: "Scholar",
+    24: "WhiteMage", 25: "BlackMage", 27: "Summoner", 28: "Scholar",
     30: "Ninja", 31: "Machinist", 32: "DarkKnight", 33: "Astrologian",
     34: "Samurai", 35: "RedMage", 37: "Gunbreaker", 38: "Dancer",
     39: "Reaper", 40: "Sage", 41: "Viper", 42: "Pictomancer",
@@ -418,7 +418,7 @@ def test_healer_gauges_values():
     u[0x09] = 55
     _put(u, 0x0A, "h", 1200)
     u[0x0C] = 1
-    out = rp.decode_gauge(27, u)
+    out = rp.decode_gauge(28, u)
     assert (out["aetherflow"], out["fairy_gauge"],
             out["seraph_timer_raw"], out["dismissed_fairy"]) == (2, 55, 1200, 1)
 
@@ -461,7 +461,7 @@ def test_magic_dps_gauges_values():
     u[0x0D] = 4
     u[0x0E] = (5 << 2) | 2
     u[0x0F] = 0x60
-    out = rp.decode_gauge(26, u)
+    out = rp.decode_gauge(27, u)
     assert (out["summon_timer_raw"], out["attunement_timer_raw"],
             out["return_summon"], out["return_summon_glam"]) == (5000, 15000, 23, 4)
     assert (out["attunement_type"], out["attunement_count"], out["aether_flags"]) == (2, 5, 0x60)
@@ -507,6 +507,11 @@ def test_ranged_gauges_values():
     assert (out["overheat_time_remaining_raw"], out["summon_time_remaining_raw"]) == (4000, 12000)
     assert (out["heat"], out["battery"], out["last_summon_battery_power"],
             out["timer_active"]) == (50, 60, 60, 1)
+
+    # 召唤机器人时 TimerActive=2（真机实测枚举 0/1/2）
+    u[0x0F] = 2
+    out = rp.decode_gauge(31, u)
+    assert out["timer_active"] == 2 and not out.get("anomalies")
 
     u = _gauge_union()
     u[0x08] = 4
@@ -650,11 +655,11 @@ def test_new_gauges_out_of_range_become_null_with_anomaly():
 def test_format_summary_generic_gauge_fields():
     snap = rp.collect_snapshot(make_world(), STATIC)
     jg = bytearray(rp.JG_READ_SIZE)
-    jg[rp.JG_OFF_CLASSJOB] = 27
+    jg[rp.JG_OFF_CLASSJOB] = 28
     jg[rp.JG_OFF_GAUGE + 0x08] = 2      # Aetherflow
     jg[rp.JG_OFF_GAUGE + 0x09] = 55     # FairyGauge
     _put(jg, rp.JG_OFF_GAUGE + 0x0A, "h", 1200)  # SeraphTimer
     jg[rp.JG_OFF_GAUGE + 0x0C] = 1      # DismissedFairy
     snap["sections"]["job_gauge"] = rp.decode_job_gauge_manager(jg)
     text = rp.format_summary(snap)
-    assert "[职业量谱] job=27 Scholar aetherflow=2 fairy_gauge=55 seraph_timer_raw=1200 dismissed_fairy=1" in text
+    assert "[职业量谱] job=28 Scholar aetherflow=2 fairy_gauge=55 seraph_timer_raw=1200 dismissed_fairy=1" in text
